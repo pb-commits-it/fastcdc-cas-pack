@@ -8,6 +8,7 @@ pub mod gc;
 pub mod hash;
 pub mod manifest;
 pub mod pack;
+pub mod repack;
 pub mod store;
 
 pub use chunker::{
@@ -27,6 +28,7 @@ pub use manifest::{
     SnapshotRecipe,
 };
 pub use pack::{Codec, PackIndexEntry, PackReader, PackSummary, PackWriter};
+pub use repack::{GcPlan, PackPlanAction, PackPlanEntry, RepackPlan, RepackPolicy, RepackStats};
 pub use store::{CasStore, RestoreStats, StoreConfig, StoreStats, VerifyReport};
 
 /// Maximum permitted raw chunk size (16 MiB).

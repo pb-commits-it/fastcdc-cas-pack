@@ -74,22 +74,19 @@ pub struct GcStats {
     pub roaring_bitmap_bytes: usize,
 }
 
+/// Reachability result produced by marking live chunks across all active packs.
+pub(crate) struct ReachabilityMark {
+    pub live_bitmaps: HashMap<u64, RoaringBitmap>,
+    pub live_dicts: HashSet<u32>,
+    pub live_chunks: u64,
+    pub dead_chunks: u64,
+    pub roaring_bitmap_bytes: usize,
+}
+
 impl CasStore {
-    /// Run crash-safe Roaring-bitmap mark-sweep and pack-compaction GC.
-    pub fn gc(&mut self, policy: GcPolicy) -> Result<GcStats> {
-        self.gc_with_hook(policy, &NoopCrashHook)
-    }
-
-    /// Run crash-safe GC with an explicit failpoint/crash-injection hook.
-    pub fn gc_with_hook(&mut self, policy: GcPolicy, hook: &dyn CrashHook) -> Result<GcStats> {
-        policy.validate()?;
-        let _lock = RepoLock::exclusive(&self.lock_path())?;
-        self.reload_if_needed()?;
-
-        let bytes_before = compute_total_disk_bytes(&self.root)?;
-
-        // Phase 1: Mark reachable chunks in per-pack RoaringBitmaps using the
-        // exact same canonical owner mapping (`self.chunk_index`) as reads.
+    /// Mark all live chunk ordinals into one RoaringBitmap per active pack using
+    /// canonical chunk-owner precedence (`self.chunk_index`, lowest `pack_id` wins).
+    pub(crate) fn mark_live_chunks(&self) -> Result<ReachabilityMark> {
         let mut live_bitmaps: HashMap<u64, RoaringBitmap> = self
             .manifest
             .packs
@@ -118,7 +115,6 @@ impl CasStore {
             }
         }
 
-        // Dictionary reachability: union of all live ZstdDict chunks + active_dict_id.
         let mut live_dicts: HashSet<u32> = HashSet::new();
         if let Some(active_id) = self.manifest.active_dict_id {
             live_dicts.insert(active_id);
@@ -131,10 +127,6 @@ impl CasStore {
         let mut sorted_packs = self.manifest.packs.clone();
         sorted_packs.sort_by_key(|p| p.pack_id);
 
-        let mut kept_packs: Vec<PackMeta> = Vec::new();
-        let mut compact_pack_ids: Vec<u64> = Vec::new();
-        let mut dead_pack_ids: Vec<u64> = Vec::new();
-
         for pmeta in &sorted_packs {
             let pid = pmeta.pack_id;
             let bm = &live_bitmaps[&pid];
@@ -145,10 +137,7 @@ impl CasStore {
             live_chunks += live;
             dead_chunks += dead;
 
-            if live == 0 {
-                dead_pack_ids.push(pid);
-            } else {
-                // Collect live ZstdDict references for all surviving chunks in this pack.
+            if live > 0 {
                 let reader = &self.packs[&pid];
                 for entry_idx in bm.iter() {
                     if let Some(e) = reader.entry_at(entry_idx) {
@@ -157,12 +146,128 @@ impl CasStore {
                         }
                     }
                 }
+            }
+        }
 
-                if dead > 0 && (dead as f64 / total as f64) >= policy.repack_threshold {
-                    compact_pack_ids.push(pid);
-                } else {
-                    kept_packs.push(pmeta.clone());
+        Ok(ReachabilityMark {
+            live_bitmaps,
+            live_dicts,
+            live_chunks,
+            dead_chunks,
+            roaring_bitmap_bytes,
+        })
+    }
+
+    /// Collect all sweepable orphaned files and stale `.tmp-*` files across every
+    /// repository directory relative to the currently loaded manifest and `CURRENT`.
+    pub(crate) fn collect_all_sweep_candidates(
+        &self,
+    ) -> Result<Vec<(PathBuf, PathBuf, SweepKind)>> {
+        let current_ptr = read_current_pointer(&self.root)?;
+        let active_manifest_file = current_ptr.manifest_filename()?;
+        let active_pack_files: HashSet<String> = self
+            .manifest
+            .packs
+            .iter()
+            .map(|p| p.filename.clone())
+            .collect();
+        let active_dict_files: HashSet<String> = self
+            .manifest
+            .dictionaries
+            .iter()
+            .map(|d| d.filename.clone())
+            .collect();
+        let active_snap_files: HashSet<String> = self
+            .manifest
+            .snapshots
+            .iter()
+            .map(|s| snapshot_filename(&s.id))
+            .collect();
+
+        let mut to_unlink: Vec<(PathBuf, PathBuf, SweepKind)> = Vec::new();
+        collect_sweep_candidates(
+            &self.root.join("packs"),
+            &active_pack_files,
+            SweepKind::Pack,
+            &mut to_unlink,
+        )?;
+        collect_sweep_candidates(
+            &self.root.join("snapshots"),
+            &active_snap_files,
+            SweepKind::Snapshot,
+            &mut to_unlink,
+        )?;
+        collect_sweep_candidates(
+            &self.root.join("dicts"),
+            &active_dict_files,
+            SweepKind::Dict,
+            &mut to_unlink,
+        )?;
+        let active_manifests: HashSet<String> = HashSet::from([active_manifest_file]);
+        collect_sweep_candidates(
+            &self.root.join("manifests"),
+            &active_manifests,
+            SweepKind::Manifest,
+            &mut to_unlink,
+        )?;
+        // Root directory: ONLY sweep `.tmp-*` files (never touch CURRENT or LOCK!).
+        if let Ok(rd) = fs::read_dir(&self.root) {
+            let mut root_tmps = Vec::new();
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".tmp-") {
+                    root_tmps.push((self.root.clone(), entry.path(), SweepKind::Temp));
                 }
+            }
+            root_tmps.sort_by(|a, b| a.1.cmp(&b.1));
+            to_unlink.extend(root_tmps);
+        }
+
+        Ok(to_unlink)
+    }
+
+    /// Run crash-safe Roaring-bitmap mark-sweep and pack-compaction GC.
+    pub fn gc(&mut self, policy: GcPolicy) -> Result<GcStats> {
+        self.gc_with_hook(policy, &NoopCrashHook)
+    }
+
+    /// Run crash-safe GC with an explicit failpoint/crash-injection hook.
+    pub fn gc_with_hook(&mut self, policy: GcPolicy, hook: &dyn CrashHook) -> Result<GcStats> {
+        policy.validate()?;
+        let _lock = RepoLock::exclusive(&self.lock_path())?;
+        self.reload_if_needed()?;
+
+        let bytes_before = compute_total_disk_bytes(&self.root)?;
+
+        // Phase 1: Mark reachable chunks in per-pack RoaringBitmaps using the
+        // exact same canonical owner mapping (`self.chunk_index`) as reads.
+        let mark = self.mark_live_chunks()?;
+        let live_bitmaps = mark.live_bitmaps;
+        let live_dicts = mark.live_dicts;
+        let live_chunks = mark.live_chunks;
+        let dead_chunks = mark.dead_chunks;
+        let roaring_bitmap_bytes = mark.roaring_bitmap_bytes;
+
+        let mut sorted_packs = self.manifest.packs.clone();
+        sorted_packs.sort_by_key(|p| p.pack_id);
+
+        let mut kept_packs: Vec<PackMeta> = Vec::new();
+        let mut compact_pack_ids: Vec<u64> = Vec::new();
+        let mut dead_pack_ids: Vec<u64> = Vec::new();
+
+        for pmeta in &sorted_packs {
+            let pid = pmeta.pack_id;
+            let bm = &live_bitmaps[&pid];
+            let total = pmeta.entry_count as u64;
+            let live = bm.len();
+            let dead = total.saturating_sub(live);
+
+            if live == 0 {
+                dead_pack_ids.push(pid);
+            } else if dead > 0 && (dead as f64 / total as f64) >= policy.repack_threshold {
+                compact_pack_ids.push(pid);
+            } else {
+                kept_packs.push(pmeta.clone());
             }
         }
 
@@ -227,7 +332,7 @@ impl CasStore {
 
                     if w.payload_bytes() >= next_manifest.pack_target_bytes {
                         let sealed = current_writer.take().unwrap();
-                        let meta = seal_compacted_pack(sealed, hook)?;
+                        let (meta, _reader) = seal_compacted_pack(sealed, hook)?;
                         compacted_metas.push(meta);
                         packs_created += 1;
                     }
@@ -235,7 +340,7 @@ impl CasStore {
             }
             if let Some(sealed) = current_writer.take() {
                 if sealed.entry_count() > 0 {
-                    let meta = seal_compacted_pack(sealed, hook)?;
+                    let (meta, _reader) = seal_compacted_pack(sealed, hook)?;
                     compacted_metas.push(meta);
                     packs_created += 1;
                 }
@@ -266,97 +371,8 @@ impl CasStore {
 
         // Phase 4: Unconditional physical sweep of retired/orphaned files and stale
         // `.tmp-*` files across all repository directories (runs even on no-op GC).
-        let current_ptr = read_current_pointer(&self.root)?;
-        let active_manifest_file = current_ptr.manifest_filename()?;
-        let active_pack_files: HashSet<String> = self
-            .manifest
-            .packs
-            .iter()
-            .map(|p| p.filename.clone())
-            .collect();
-        let active_dict_files: HashSet<String> = self
-            .manifest
-            .dictionaries
-            .iter()
-            .map(|d| d.filename.clone())
-            .collect();
-        let active_snap_files: HashSet<String> = self
-            .manifest
-            .snapshots
-            .iter()
-            .map(|s| snapshot_filename(&s.id))
-            .collect();
-
-        let mut to_unlink: Vec<(PathBuf, PathBuf, SweepKind)> = Vec::new();
-
-        // Collect candidates deterministically across each directory.
-        collect_sweep_candidates(
-            &self.root.join("packs"),
-            &active_pack_files,
-            SweepKind::Pack,
-            &mut to_unlink,
-        )?;
-        collect_sweep_candidates(
-            &self.root.join("snapshots"),
-            &active_snap_files,
-            SweepKind::Snapshot,
-            &mut to_unlink,
-        )?;
-        collect_sweep_candidates(
-            &self.root.join("dicts"),
-            &active_dict_files,
-            SweepKind::Dict,
-            &mut to_unlink,
-        )?;
-        let active_manifests: HashSet<String> = HashSet::from([active_manifest_file]);
-        collect_sweep_candidates(
-            &self.root.join("manifests"),
-            &active_manifests,
-            SweepKind::Manifest,
-            &mut to_unlink,
-        )?;
-        // Root directory: ONLY sweep `.tmp-*` files (never touch CURRENT or LOCK!).
-        if let Ok(rd) = fs::read_dir(&self.root) {
-            let mut root_tmps = Vec::new();
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(".tmp-") {
-                    root_tmps.push((self.root.clone(), entry.path(), SweepKind::Temp));
-                }
-            }
-            root_tmps.sort_by(|a, b| a.1.cmp(&b.1));
-            to_unlink.extend(root_tmps);
-        }
-
-        let mut packs_deleted = 0usize;
-        let mut dicts_deleted = 0usize;
-        let mut snapshots_orphaned_deleted = 0usize;
-        let mut manifests_pruned = 0usize;
-        let mut temp_files_cleaned = 0usize;
-        let mut dirty_dirs: HashSet<PathBuf> = HashSet::new();
-
-        for (idx, (dir, path, kind)) in to_unlink.into_iter().enumerate() {
-            hook.on_point(CrashPoint::BeforeUnlinkRetired(idx))?;
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    dirty_dirs.insert(dir);
-                    match kind {
-                        SweepKind::Pack => packs_deleted += 1,
-                        SweepKind::Snapshot => snapshots_orphaned_deleted += 1,
-                        SweepKind::Dict => dicts_deleted += 1,
-                        SweepKind::Manifest => manifests_pruned += 1,
-                        SweepKind::Temp => temp_files_cleaned += 1,
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::Io(e)),
-            }
-            hook.on_point(CrashPoint::AfterUnlinkRetired(idx))?;
-        }
-
-        for dir in dirty_dirs {
-            sync_dir(&dir)?;
-        }
+        let to_unlink = self.collect_all_sweep_candidates()?;
+        let sweep_counts = execute_unlink_list(to_unlink, hook)?;
 
         let bytes_after = compute_total_disk_bytes(&self.root)?;
         let bytes_reclaimed = bytes_before.saturating_sub(bytes_after);
@@ -367,11 +383,11 @@ impl CasStore {
             packs_kept,
             packs_repacked,
             packs_created,
-            packs_deleted,
-            dicts_deleted,
-            snapshots_orphaned_deleted,
-            manifests_pruned,
-            temp_files_cleaned,
+            packs_deleted: sweep_counts.packs_deleted,
+            dicts_deleted: sweep_counts.dicts_deleted,
+            snapshots_orphaned_deleted: sweep_counts.snapshots_orphaned_deleted,
+            manifests_pruned: sweep_counts.manifests_pruned,
+            temp_files_cleaned: sweep_counts.temp_files_cleaned,
             bytes_before,
             bytes_after,
             bytes_reclaimed,
@@ -380,25 +396,77 @@ impl CasStore {
     }
 }
 
-fn seal_compacted_pack(writer: PackWriter, hook: &dyn CrashHook) -> Result<PackMeta> {
+pub(crate) struct SweepCounts {
+    pub packs_deleted: usize,
+    pub dicts_deleted: usize,
+    pub snapshots_orphaned_deleted: usize,
+    pub manifests_pruned: usize,
+    pub temp_files_cleaned: usize,
+}
+
+pub(crate) fn execute_unlink_list(
+    to_unlink: Vec<(PathBuf, PathBuf, SweepKind)>,
+    hook: &dyn CrashHook,
+) -> Result<SweepCounts> {
+    let mut counts = SweepCounts {
+        packs_deleted: 0,
+        dicts_deleted: 0,
+        snapshots_orphaned_deleted: 0,
+        manifests_pruned: 0,
+        temp_files_cleaned: 0,
+    };
+    let mut dirty_dirs: HashSet<PathBuf> = HashSet::new();
+
+    for (idx, (dir, path, kind)) in to_unlink.into_iter().enumerate() {
+        hook.on_point(CrashPoint::BeforeUnlinkRetired(idx))?;
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                dirty_dirs.insert(dir);
+                match kind {
+                    SweepKind::Pack => counts.packs_deleted += 1,
+                    SweepKind::Snapshot => counts.snapshots_orphaned_deleted += 1,
+                    SweepKind::Dict => counts.dicts_deleted += 1,
+                    SweepKind::Manifest => counts.manifests_pruned += 1,
+                    SweepKind::Temp => counts.temp_files_cleaned += 1,
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(e)),
+        }
+        hook.on_point(CrashPoint::AfterUnlinkRetired(idx))?;
+    }
+
+    let mut sorted_dirs: Vec<PathBuf> = dirty_dirs.into_iter().collect();
+    sorted_dirs.sort();
+    for dir in sorted_dirs {
+        sync_dir(&dir)?;
+    }
+    Ok(counts)
+}
+
+pub(crate) fn seal_compacted_pack(
+    writer: PackWriter,
+    hook: &dyn CrashHook,
+) -> Result<(PackMeta, PackReader)> {
     let pid = writer.pack_id();
     let nonce = generate_nonce()?;
     let fname = pack_filename(pid, &nonce);
     let summary = writer.finish(&fname, hook)?;
     // Verify newly sealed pack opens cleanly before committing it to the manifest.
-    let _reader = PackReader::open(&summary.path)?;
-    Ok(PackMeta {
+    let reader = PackReader::open(&summary.path)?;
+    let meta = PackMeta {
         pack_id: summary.pack_id,
         filename: summary.filename,
         entry_count: summary.entry_count,
         file_bytes: summary.file_bytes,
         raw_bytes: summary.raw_bytes,
         index_blake3: summary.index_blake3,
-    })
+    };
+    Ok((meta, reader))
 }
 
-#[derive(Clone, Copy)]
-enum SweepKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SweepKind {
     Pack,
     Snapshot,
     Dict,
