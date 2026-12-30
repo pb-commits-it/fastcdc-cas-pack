@@ -1,5 +1,6 @@
 //! Embeddable SIMD-accelerated Gear-hash FastCDC content-addressed packfile engine.
 
+pub mod bundle;
 pub mod chunker;
 pub mod dict;
 pub mod error;
@@ -7,10 +8,12 @@ pub mod fsync;
 pub mod gc;
 pub mod hash;
 pub mod manifest;
+pub mod merkle;
 pub mod pack;
 pub mod repack;
 pub mod store;
 
+pub use bundle::{ExportStats, ImportOptions, ImportStats, DEFAULT_MAX_IMPORT_BYTES};
 pub use chunker::{
     active_backend, is_backend_supported, Chunk, ChunkerConfig, FastCdcChunker, SimdBackend,
     StreamChunker,
@@ -26,6 +29,10 @@ pub use hash::{ChunkId, SnapshotId};
 pub use manifest::{
     CurrentPointer, Manifest, PackMeta, SnapshotFileEntry, SnapshotKind, SnapshotMeta,
     SnapshotRecipe,
+};
+pub use merkle::{
+    compute_chunks_merkle_root, compute_entry_leaf, compute_snapshot_merkle_root, FileChangeKind,
+    FileDiffEntry, MerkleProof, SnapshotDiff,
 };
 pub use pack::{Codec, PackIndexEntry, PackReader, PackSummary, PackWriter};
 pub use repack::{GcPlan, PackPlanAction, PackPlanEntry, RepackPlan, RepackPolicy, RepackStats};

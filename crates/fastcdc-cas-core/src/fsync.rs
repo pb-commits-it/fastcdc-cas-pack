@@ -20,6 +20,7 @@ pub enum CrashPoint {
     AfterPackRenameBeforeDirFsync,
     AfterDictFsyncBeforeRename,
     AfterSnapshotFsyncBeforeRename,
+    AfterSnapshotRenameBeforeDirFsync,
     AfterManifestWriteBeforeFsync,
     AfterManifestFsyncBeforeRename,
     AfterCurrentFsyncBeforeRename,

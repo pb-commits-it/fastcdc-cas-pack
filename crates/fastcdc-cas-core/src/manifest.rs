@@ -213,6 +213,8 @@ pub struct SnapshotMeta {
     pub file_count: usize,
     pub created_at_epoch_ms: u64,
     pub tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merkle_root: Option<String>,
 }
 
 /// Immutable repository manifest at a given generation.
@@ -284,6 +286,8 @@ pub struct SnapshotRecipe {
     pub entries: Vec<SnapshotFileEntry>,
     pub created_at_epoch_ms: u64,
     pub tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merkle_root: Option<String>,
 }
 
 impl SnapshotRecipe {
@@ -346,6 +350,17 @@ impl SnapshotRecipe {
                         self.total_bytes
                     )));
                 }
+            }
+        }
+        if let Some(ref root_hex) = self.merkle_root {
+            let expected = hex_to_bytes32(root_hex)
+                .map_err(|_| Error::Corruption("invalid merkle_root in snapshot recipe".into()))?;
+            let actual = crate::merkle::compute_snapshot_merkle_root(self)?;
+            if actual != expected {
+                return Err(Error::Corruption(format!(
+                    "snapshot recipe merkle_root mismatch: stored={root_hex}, computed={}",
+                    bytes_to_hex(&actual)
+                )));
             }
         }
         Ok(())

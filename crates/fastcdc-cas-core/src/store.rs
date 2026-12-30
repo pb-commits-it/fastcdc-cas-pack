@@ -16,6 +16,9 @@ use crate::manifest::{
     SnapshotKind, SnapshotMeta, SnapshotRecipe, FORMAT_VERSION, MANIFEST_ENVELOPE_MAGIC,
     SNAPSHOT_ENVELOPE_MAGIC,
 };
+use crate::merkle::{
+    compute_snapshot_merkle_root, FileChangeKind, FileDiffEntry, MerkleProof, SnapshotDiff,
+};
 use crate::pack::{PackReader, PackWriter};
 use crate::{Error, Result, MAX_DICT_SIZE, MAX_METADATA_SIZE};
 use serde::{Deserialize, Serialize};
@@ -276,7 +279,7 @@ impl CasStore {
 
         let content_blake3 = bytes_to_hex(blake3::hash(data).as_bytes());
         let now = now_epoch_ms();
-        let recipe = SnapshotRecipe {
+        let mut recipe = SnapshotRecipe {
             version: FORMAT_VERSION,
             kind: SnapshotKind::Blob,
             total_bytes: data.len() as u64,
@@ -290,7 +293,10 @@ impl CasStore {
             }],
             created_at_epoch_ms: now,
             tags: tags.clone(),
+            merkle_root: None,
         };
+        let merkle_root = bytes_to_hex(&compute_snapshot_merkle_root(&recipe)?);
+        recipe.merkle_root = Some(merkle_root.clone());
         let snap_id = persist_snapshot_recipe(&self.root, &recipe, hook)?;
 
         self.commit_snapshot_manifest(
@@ -304,6 +310,7 @@ impl CasStore {
                 file_count: 1,
                 created_at_epoch_ms: now,
                 tags,
+                merkle_root: Some(merkle_root),
             },
             hook,
         )?;
@@ -378,7 +385,7 @@ impl CasStore {
         let new_packs = staging.finish(&NoopCrashHook)?;
         let content_blake3 = hasher.finalize().to_hex().to_string();
         let now = now_epoch_ms();
-        let recipe = SnapshotRecipe {
+        let mut recipe = SnapshotRecipe {
             version: FORMAT_VERSION,
             kind: SnapshotKind::Blob,
             total_bytes,
@@ -392,7 +399,10 @@ impl CasStore {
             }],
             created_at_epoch_ms: now,
             tags: tags.clone(),
+            merkle_root: None,
         };
+        let merkle_root = bytes_to_hex(&compute_snapshot_merkle_root(&recipe)?);
+        recipe.merkle_root = Some(merkle_root.clone());
         let snap_id = persist_snapshot_recipe(&self.root, &recipe, &NoopCrashHook)?;
 
         self.commit_snapshot_manifest(
@@ -406,6 +416,7 @@ impl CasStore {
                 file_count: 1,
                 created_at_epoch_ms: now,
                 tags,
+                merkle_root: Some(merkle_root),
             },
             &NoopCrashHook,
         )?;
@@ -507,7 +518,7 @@ impl CasStore {
         let new_packs = staging.finish(hook)?;
         let now = now_epoch_ms();
         let file_count = entries.len();
-        let recipe = SnapshotRecipe {
+        let mut recipe = SnapshotRecipe {
             version: FORMAT_VERSION,
             kind: SnapshotKind::Directory,
             total_bytes,
@@ -515,7 +526,10 @@ impl CasStore {
             entries,
             created_at_epoch_ms: now,
             tags: tags.clone(),
+            merkle_root: None,
         };
+        let merkle_root = bytes_to_hex(&compute_snapshot_merkle_root(&recipe)?);
+        recipe.merkle_root = Some(merkle_root.clone());
         let snap_id = persist_snapshot_recipe(&self.root, &recipe, hook)?;
 
         self.commit_snapshot_manifest(
@@ -529,6 +543,7 @@ impl CasStore {
                 file_count,
                 created_at_epoch_ms: now,
                 tags,
+                merkle_root: Some(merkle_root),
             },
             hook,
         )?;
@@ -575,6 +590,328 @@ impl CasStore {
             )));
         }
         Ok(out)
+    }
+
+    /// Stream a single-blob snapshot directly into `writer` while computing and verifying
+    /// its end-to-end length and BLAKE3 digest.
+    pub fn read_blob_to_writer<W: Write>(
+        &mut self,
+        snap_id: &SnapshotId,
+        mut writer: W,
+    ) -> Result<u64> {
+        let _lock = RepoLock::shared(&self.lock_path())?;
+        self.reload_if_needed()?;
+
+        if !self.manifest.snapshots.iter().any(|s| &s.id == snap_id) {
+            return Err(Error::SnapshotNotFound(snap_id.to_hex()));
+        }
+        let recipe = load_snapshot_recipe(&self.root, snap_id)?;
+        if recipe.kind != SnapshotKind::Blob {
+            return Err(Error::InvalidConfig(format!(
+                "snapshot {snap_id} is a directory snapshot; use restore_directory"
+            )));
+        }
+        let entry = &recipe.entries[0];
+        let mut hasher = blake3::Hasher::new();
+        let mut written = 0u64;
+        for cid in &entry.chunks {
+            let chunk = self.read_chunk_unlocked(cid)?;
+            writer.write_all(&chunk)?;
+            hasher.update(&chunk);
+            written = written
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| Error::Corruption("streamed blob size overflow".into()))?;
+        }
+        writer.flush()?;
+
+        if written != entry.size {
+            return Err(Error::Corruption(format!(
+                "snapshot {snap_id} streamed length {written} != recipe size {}",
+                entry.size
+            )));
+        }
+        let actual_hash = hasher.finalize().to_hex().to_string();
+        if actual_hash != entry.file_blake3 {
+            return Err(Error::Corruption(format!(
+                "snapshot {snap_id} streamed BLAKE3 mismatch: expected {}, got {actual_hash}",
+                entry.file_blake3
+            )));
+        }
+        Ok(written)
+    }
+
+    /// Return the verified 64-character lowercase hex BLAKE3 Merkle root for `snap_id`.
+    ///
+    /// Computes the root on-the-fly for v0.1 recipes that predate `merkle_root`.
+    pub fn snapshot_merkle_root(&mut self, snap_id: &SnapshotId) -> Result<String> {
+        let _lock = RepoLock::shared(&self.lock_path())?;
+        self.reload_if_needed()?;
+
+        if !self.manifest.snapshots.iter().any(|s| &s.id == snap_id) {
+            return Err(Error::SnapshotNotFound(snap_id.to_hex()));
+        }
+        let recipe = load_snapshot_recipe(&self.root, snap_id)?;
+        let root = compute_snapshot_merkle_root(&recipe)?;
+        Ok(bytes_to_hex(&root))
+    }
+
+    /// Build a preimage- and position-bound Merkle inclusion proof for `rel_path` in `snap_id`.
+    ///
+    /// For blob snapshots, pass `rel_path = ""`.
+    pub fn merkle_proof_for_entry(
+        &mut self,
+        snap_id: &SnapshotId,
+        rel_path: &str,
+    ) -> Result<MerkleProof> {
+        let _lock = RepoLock::shared(&self.lock_path())?;
+        self.reload_if_needed()?;
+
+        if !self.manifest.snapshots.iter().any(|s| &s.id == snap_id) {
+            return Err(Error::SnapshotNotFound(snap_id.to_hex()));
+        }
+        let recipe = load_snapshot_recipe(&self.root, snap_id)?;
+        let idx = recipe
+            .entries
+            .iter()
+            .position(|e| e.rel_path == rel_path)
+            .ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "entry {rel_path:?} not found in snapshot {snap_id}"
+                ))
+            })?;
+        MerkleProof::build(&recipe, idx)
+    }
+
+    /// Compute a semantic file- and chunk-level diff between two snapshots of the same kind.
+    pub fn diff_snapshots(
+        &mut self,
+        base_id: &SnapshotId,
+        target_id: &SnapshotId,
+    ) -> Result<SnapshotDiff> {
+        let _lock = RepoLock::shared(&self.lock_path())?;
+        self.reload_if_needed()?;
+
+        if !self.manifest.snapshots.iter().any(|s| &s.id == base_id) {
+            return Err(Error::SnapshotNotFound(base_id.to_hex()));
+        }
+        if !self.manifest.snapshots.iter().any(|s| &s.id == target_id) {
+            return Err(Error::SnapshotNotFound(target_id.to_hex()));
+        }
+
+        let base_recipe = load_snapshot_recipe(&self.root, base_id)?;
+        let target_recipe = load_snapshot_recipe(&self.root, target_id)?;
+        if base_recipe.kind != target_recipe.kind {
+            return Err(Error::InvalidConfig(format!(
+                "cannot diff snapshots of different kinds ({:?} vs {:?})",
+                base_recipe.kind, target_recipe.kind
+            )));
+        }
+
+        let base_merkle_root = bytes_to_hex(&compute_snapshot_merkle_root(&base_recipe)?);
+        let target_merkle_root = bytes_to_hex(&compute_snapshot_merkle_root(&target_recipe)?);
+
+        let mut base_unique: HashSet<ChunkId> = HashSet::new();
+        for e in &base_recipe.entries {
+            for &cid in &e.chunks {
+                base_unique.insert(cid);
+            }
+        }
+        let mut target_unique: HashSet<ChunkId> = HashSet::new();
+        for e in &target_recipe.entries {
+            for &cid in &e.chunks {
+                target_unique.insert(cid);
+            }
+        }
+
+        let unique_chunks_base = base_unique.len();
+        let unique_chunks_target = target_unique.len();
+        let unique_chunks_shared = target_unique.intersection(&base_unique).count();
+        let mut unique_chunks_only_in_target = 0usize;
+        let mut bytes_to_transfer_incremental = 0u64;
+        for cid in target_unique.difference(&base_unique) {
+            unique_chunks_only_in_target += 1;
+            bytes_to_transfer_incremental =
+                bytes_to_transfer_incremental.saturating_add(self.chunk_raw_len_unlocked(cid)?);
+        }
+
+        let mut entries = Vec::new();
+        let mut files_added = 0usize;
+        let mut files_removed = 0usize;
+        let mut files_modified = 0usize;
+        let mut files_mode_changed = 0usize;
+        let mut files_unchanged = 0usize;
+
+        let mut bi = 0usize;
+        let mut ti = 0usize;
+        while bi < base_recipe.entries.len() || ti < target_recipe.entries.len() {
+            match (base_recipe.entries.get(bi), target_recipe.entries.get(ti)) {
+                (Some(be), Some(te)) => match be.rel_path.cmp(&te.rel_path) {
+                    std::cmp::Ordering::Less => {
+                        let old_set: HashSet<ChunkId> = be.chunks.iter().copied().collect();
+                        files_removed += 1;
+                        entries.push(FileDiffEntry {
+                            rel_path: be.rel_path.clone(),
+                            kind: FileChangeKind::Removed,
+                            old_size: Some(be.size),
+                            new_size: None,
+                            old_mode: Some(be.mode),
+                            new_mode: None,
+                            shared_chunks: 0,
+                            added_chunks: 0,
+                            removed_chunks: old_set.len(),
+                            delta_bytes_added: 0,
+                            reused_bytes: 0,
+                        });
+                        bi += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let new_set: HashSet<ChunkId> = te.chunks.iter().copied().collect();
+                        let mut added_bytes = 0u64;
+                        for cid in &new_set {
+                            added_bytes =
+                                added_bytes.saturating_add(self.chunk_raw_len_unlocked(cid)?);
+                        }
+                        files_added += 1;
+                        entries.push(FileDiffEntry {
+                            rel_path: te.rel_path.clone(),
+                            kind: FileChangeKind::Added,
+                            old_size: None,
+                            new_size: Some(te.size),
+                            old_mode: None,
+                            new_mode: Some(te.mode),
+                            shared_chunks: 0,
+                            added_chunks: new_set.len(),
+                            removed_chunks: 0,
+                            delta_bytes_added: added_bytes,
+                            reused_bytes: 0,
+                        });
+                        ti += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if be.file_blake3 == te.file_blake3 && be.size == te.size {
+                            if be.mode == te.mode {
+                                files_unchanged += 1;
+                            } else {
+                                let new_set: HashSet<ChunkId> = te.chunks.iter().copied().collect();
+                                let mut reused = 0u64;
+                                for cid in &new_set {
+                                    reused =
+                                        reused.saturating_add(self.chunk_raw_len_unlocked(cid)?);
+                                }
+                                files_mode_changed += 1;
+                                entries.push(FileDiffEntry {
+                                    rel_path: te.rel_path.clone(),
+                                    kind: FileChangeKind::ModeChanged,
+                                    old_size: Some(be.size),
+                                    new_size: Some(te.size),
+                                    old_mode: Some(be.mode),
+                                    new_mode: Some(te.mode),
+                                    shared_chunks: new_set.len(),
+                                    added_chunks: 0,
+                                    removed_chunks: 0,
+                                    delta_bytes_added: 0,
+                                    reused_bytes: reused,
+                                });
+                            }
+                        } else {
+                            let old_set: HashSet<ChunkId> = be.chunks.iter().copied().collect();
+                            let new_set: HashSet<ChunkId> = te.chunks.iter().copied().collect();
+                            let mut shared_chunks = 0usize;
+                            let mut added_chunks = 0usize;
+                            let mut delta_bytes_added = 0u64;
+                            let mut reused_bytes = 0u64;
+                            for cid in &new_set {
+                                let rlen = self.chunk_raw_len_unlocked(cid)?;
+                                if old_set.contains(cid) {
+                                    shared_chunks += 1;
+                                    reused_bytes = reused_bytes.saturating_add(rlen);
+                                } else {
+                                    added_chunks += 1;
+                                    delta_bytes_added = delta_bytes_added.saturating_add(rlen);
+                                }
+                            }
+                            let removed_chunks = old_set.difference(&new_set).count();
+                            files_modified += 1;
+                            entries.push(FileDiffEntry {
+                                rel_path: te.rel_path.clone(),
+                                kind: FileChangeKind::Modified,
+                                old_size: Some(be.size),
+                                new_size: Some(te.size),
+                                old_mode: Some(be.mode),
+                                new_mode: Some(te.mode),
+                                shared_chunks,
+                                added_chunks,
+                                removed_chunks,
+                                delta_bytes_added,
+                                reused_bytes,
+                            });
+                        }
+                        bi += 1;
+                        ti += 1;
+                    }
+                },
+                (Some(be), None) => {
+                    let old_set: HashSet<ChunkId> = be.chunks.iter().copied().collect();
+                    files_removed += 1;
+                    entries.push(FileDiffEntry {
+                        rel_path: be.rel_path.clone(),
+                        kind: FileChangeKind::Removed,
+                        old_size: Some(be.size),
+                        new_size: None,
+                        old_mode: Some(be.mode),
+                        new_mode: None,
+                        shared_chunks: 0,
+                        added_chunks: 0,
+                        removed_chunks: old_set.len(),
+                        delta_bytes_added: 0,
+                        reused_bytes: 0,
+                    });
+                    bi += 1;
+                }
+                (None, Some(te)) => {
+                    let new_set: HashSet<ChunkId> = te.chunks.iter().copied().collect();
+                    let mut added_bytes = 0u64;
+                    for cid in &new_set {
+                        added_bytes = added_bytes.saturating_add(self.chunk_raw_len_unlocked(cid)?);
+                    }
+                    files_added += 1;
+                    entries.push(FileDiffEntry {
+                        rel_path: te.rel_path.clone(),
+                        kind: FileChangeKind::Added,
+                        old_size: None,
+                        new_size: Some(te.size),
+                        old_mode: None,
+                        new_mode: Some(te.mode),
+                        shared_chunks: 0,
+                        added_chunks: new_set.len(),
+                        removed_chunks: 0,
+                        delta_bytes_added: added_bytes,
+                        reused_bytes: 0,
+                    });
+                    ti += 1;
+                }
+                (None, None) => break,
+            }
+        }
+
+        Ok(SnapshotDiff {
+            base_id: *base_id,
+            target_id: *target_id,
+            kind: base_recipe.kind,
+            base_merkle_root,
+            target_merkle_root,
+            files_added,
+            files_removed,
+            files_modified,
+            files_mode_changed,
+            files_unchanged,
+            unique_chunks_base,
+            unique_chunks_target,
+            unique_chunks_shared,
+            unique_chunks_only_in_target,
+            bytes_to_transfer_incremental,
+            entries,
+        })
     }
 
     /// Restore a directory snapshot into `dest_dir` with strict fd-anchored
@@ -858,6 +1195,21 @@ impl CasStore {
         Ok(self.manifest.packs.clone())
     }
 
+    pub(crate) fn chunk_raw_len_unlocked(&self, id: &ChunkId) -> Result<u64> {
+        let &(pack_id, entry_idx) = self
+            .chunk_index
+            .get(id)
+            .ok_or_else(|| Error::ChunkNotFound(id.to_hex()))?;
+        let reader = self
+            .packs
+            .get(&pack_id)
+            .ok_or_else(|| Error::Corruption(format!("active pack {pack_id} not loaded")))?;
+        let entry = reader.entry_at(entry_idx).ok_or_else(|| {
+            Error::Corruption(format!("invalid entry_idx {entry_idx} in pack {pack_id}"))
+        })?;
+        Ok(entry.raw_len as u64)
+    }
+
     pub(crate) fn read_chunk_unlocked(&self, id: &ChunkId) -> Result<Vec<u8>> {
         let &(pack_id, entry_idx) = self
             .chunk_index
@@ -876,7 +1228,7 @@ impl CasStore {
         reader.read_entry(&entry, &self.dicts)
     }
 
-    fn commit_snapshot_manifest(
+    pub(crate) fn commit_snapshot_manifest(
         &mut self,
         mut next_manifest: Manifest,
         new_packs: Vec<(PackMeta, PackReader)>,
@@ -916,7 +1268,7 @@ impl CasStore {
 }
 
 /// Stages new unique chunks into one or more packfiles (splitting at `pack_target_bytes`).
-struct PackStaging<'a> {
+pub(crate) struct PackStaging<'a> {
     packs_dir: PathBuf,
     manifest: &'a mut Manifest,
     existing_index: &'a HashMap<ChunkId, (u64, u32)>,
@@ -927,7 +1279,7 @@ struct PackStaging<'a> {
 }
 
 impl<'a> PackStaging<'a> {
-    fn new(
+    pub(crate) fn new(
         root: &Path,
         manifest: &'a mut Manifest,
         existing_index: &'a HashMap<ChunkId, (u64, u32)>,
@@ -944,7 +1296,12 @@ impl<'a> PackStaging<'a> {
         }
     }
 
-    fn ensure_chunk(&mut self, id: ChunkId, plaintext: &[u8], hook: &dyn CrashHook) -> Result<()> {
+    pub(crate) fn ensure_chunk(
+        &mut self,
+        id: ChunkId,
+        plaintext: &[u8],
+        hook: &dyn CrashHook,
+    ) -> Result<()> {
         if self.existing_index.contains_key(&id) || !self.staged_ids.insert(id) {
             return Ok(());
         }
@@ -993,7 +1350,7 @@ impl<'a> PackStaging<'a> {
         Ok(())
     }
 
-    fn finish(mut self, hook: &dyn CrashHook) -> Result<Vec<(PackMeta, PackReader)>> {
+    pub(crate) fn finish(mut self, hook: &dyn CrashHook) -> Result<Vec<(PackMeta, PackReader)>> {
         self.seal_current(hook)?;
         Ok(self.finished)
     }
@@ -1079,6 +1436,52 @@ pub(crate) fn write_manifest_and_swap_current(
     Ok((mname, manifest_blake3))
 }
 
+/// Persist a verbatim `FCDCSNP1` recipe envelope durably.
+///
+/// When the target file already exists (for example, on retry after a crash between
+/// `rename()` and `sync_dir(snapshots/)`), this verifies the existing envelope against
+/// `snap_id` (atomically rewriting if corrupt) and explicitly fsyncs both the file
+/// and `snapshots/` directory before returning.
+pub(crate) fn persist_snapshot_recipe_raw(
+    root: &Path,
+    snap_id: &SnapshotId,
+    raw_envelope: &[u8],
+    hook: &dyn CrashHook,
+) -> Result<()> {
+    let expected_hex = snap_id.to_hex();
+    let _ = decode_envelope(SNAPSHOT_ENVELOPE_MAGIC, raw_envelope, Some(&expected_hex))?;
+
+    let snaps_dir = root.join("snapshots");
+    let fname = snapshot_filename(snap_id);
+    let final_path = snaps_dir.join(&fname);
+    if final_path.exists() {
+        let existing_valid = read_bounded(&final_path, MAX_METADATA_SIZE)
+            .and_then(|raw| decode_envelope(SNAPSHOT_ENVELOPE_MAGIC, &raw, Some(&expected_hex)))
+            .is_ok();
+        if existing_valid {
+            let f = fs::File::open(&final_path)?;
+            f.sync_all()?;
+            hook.on_point(CrashPoint::AfterSnapshotRenameBeforeDirFsync)?;
+            sync_dir(&snaps_dir)?;
+            return Ok(());
+        }
+    }
+
+    atomic_write_file(
+        &snaps_dir,
+        &fname,
+        "snap",
+        raw_envelope,
+        WriteCrashPoints {
+            before_fsync: None,
+            before_rename: Some(CrashPoint::AfterSnapshotFsyncBeforeRename),
+            before_dir_fsync: Some(CrashPoint::AfterSnapshotRenameBeforeDirFsync),
+        },
+        hook,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn persist_snapshot_recipe(
     root: &Path,
     recipe: &SnapshotRecipe,
@@ -1088,22 +1491,8 @@ pub(crate) fn persist_snapshot_recipe(
     let payload = serde_json::to_vec(recipe)
         .map_err(|e| Error::Serialization(format!("failed to serialize snapshot recipe: {e}")))?;
     let snap_id = SnapshotId::from_bytes(&payload);
-    let fname = snapshot_filename(&snap_id);
-    let final_path = root.join("snapshots").join(&fname);
-    if !final_path.exists() {
-        let envelope = encode_envelope(SNAPSHOT_ENVELOPE_MAGIC, &payload);
-        atomic_write_file(
-            &root.join("snapshots"),
-            &fname,
-            "snap",
-            &envelope,
-            WriteCrashPoints {
-                before_rename: Some(CrashPoint::AfterSnapshotFsyncBeforeRename),
-                ..Default::default()
-            },
-            hook,
-        )?;
-    }
+    let envelope = encode_envelope(SNAPSHOT_ENVELOPE_MAGIC, &payload);
+    persist_snapshot_recipe_raw(root, &snap_id, &envelope, hook)?;
     Ok(snap_id)
 }
 

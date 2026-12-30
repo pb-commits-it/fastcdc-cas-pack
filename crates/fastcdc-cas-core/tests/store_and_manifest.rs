@@ -163,6 +163,7 @@ fn path_traversal_and_symlink_escape_rejected_on_ingest_and_restore() {
             }],
             created_at_epoch_ms: 0,
             tags: BTreeMap::new(),
+            merkle_root: None,
         };
         assert!(
             matches!(recipe.validate(), Err(Error::PathTraversal(_))),
@@ -194,6 +195,7 @@ fn path_traversal_and_symlink_escape_rejected_on_ingest_and_restore() {
         ],
         created_at_epoch_ms: 0,
         tags: BTreeMap::new(),
+        merkle_root: None,
     };
     assert!(matches!(
         conflict_recipe.validate(),
