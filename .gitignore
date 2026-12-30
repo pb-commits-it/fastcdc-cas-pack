@@ -1,0 +1,13 @@
+/target/
+/.toolchain/
+/dist/
+/.venv/
+/.pytest_cache/
+/.ruff_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.whl
+*.so
+*.pyd
+.DS_Store

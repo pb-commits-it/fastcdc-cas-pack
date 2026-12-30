@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fastcdc-cas-core",
+    "crates/fastcdc-cas-cli",
+    "crates/fastcdc-cas-py",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85.0"
+license = "MIT"
+repository = "https://github.com/pb-commits-it/fastcdc-cas-pack"
+description = "Embeddable SIMD Gear-hash FastCDC content-addressed packfile engine"
+
+[workspace.dependencies]
+blake3 = "1.8"
+clap = { version = "4.5", features = ["derive"] }
+crc32c = "0.6"
+flate2 = "1.1"
+getrandom = "0.3"
+libc = "0.2"
+memmap2 = "0.9"
+proptest = ">=1.6.0, <1.8.0"
+pyo3 = { version = "0.29", features = ["abi3-py312"] }
+roaring = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2.0"
+zstd = "0.13"
+zstd-safe = "7.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
