@@ -418,3 +418,43 @@ fn ingest_rejects_fifo_without_blocking_and_concurrent_open_or_create_succeeds()
         3
     );
 }
+
+#[test]
+fn put_bytes_batch_commits_single_generation_and_roundtrips_via_get_bytes_batch() {
+    let repo_dir = TempDir::new().unwrap();
+    let cfg = StoreConfig {
+        chunker: ChunkerConfig::new(512, 2048, 8192, 2).unwrap(),
+        compression_level: 1,
+        pack_target_bytes: 256 * 1024,
+    };
+    let mut store = CasStore::create(repo_dir.path(), cfg).unwrap();
+    let gen0 = store.stats().unwrap().generation;
+
+    // Empty batch is a no-op without bumping generation.
+    let empty: Vec<Vec<u8>> = Vec::new();
+    assert!(store
+        .put_bytes_batch(&empty, BTreeMap::new())
+        .unwrap()
+        .is_empty());
+    assert_eq!(store.stats().unwrap().generation, gen0);
+
+    let shared = prng_bytes(0xb000, 12 * 1024);
+    let items: Vec<Vec<u8>> = (0..16u64)
+        .map(|i| {
+            let mut b = shared.clone();
+            b.extend_from_slice(&prng_bytes(0xb100 + i, 4096));
+            b
+        })
+        .collect();
+
+    let mut tags = BTreeMap::new();
+    tags.insert("batch".into(), "true".into());
+    let ids = store.put_bytes_batch(&items, tags).unwrap();
+    assert_eq!(ids.len(), 16);
+    assert_eq!(store.stats().unwrap().generation, gen0 + 1);
+    assert_eq!(store.list_snapshots().unwrap().len(), 16);
+
+    let got = store.get_bytes_batch(&ids).unwrap();
+    assert_eq!(got, items);
+    assert!(store.verify(true).unwrap().ok);
+}

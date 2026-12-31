@@ -318,6 +318,89 @@ impl CasStore {
         Ok(snap_id)
     }
 
+    /// Store multiple byte slices in a single atomic manifest generation (`generation + 1`).
+    ///
+    /// Acquires `LOCK_EX` once, deduplicates all chunks across the batch into shared
+    /// `PackStaging` packs, persists each snapshot recipe durably, and swaps `CURRENT` once.
+    pub fn put_bytes_batch<T: AsRef<[u8]>>(
+        &mut self,
+        items: &[T],
+        tags: BTreeMap<String, String>,
+    ) -> Result<Vec<SnapshotId>> {
+        let _lock = RepoLock::exclusive(&self.lock_path())?;
+        self.reload_if_needed()?;
+
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut next_manifest = self.manifest.clone();
+        let mut staging = PackStaging::new(
+            &self.root,
+            &mut next_manifest,
+            &self.chunk_index,
+            &self.dicts,
+        );
+
+        let now = now_epoch_ms();
+        let mut prepared: Vec<(SnapshotRecipe, usize, String)> = Vec::with_capacity(items.len());
+
+        for item in items {
+            let data = item.as_ref();
+            let mut chunk_ids = Vec::new();
+            for c in self.chunker.chunk_iter(data) {
+                let slice = &data[c.offset..c.offset + c.length];
+                let id = ChunkId::from_bytes(slice);
+                staging.ensure_chunk(id, slice, &NoopCrashHook)?;
+                chunk_ids.push(id);
+            }
+            let content_blake3 = bytes_to_hex(blake3::hash(data).as_bytes());
+            let chunk_count = chunk_ids.len();
+            let mut recipe = SnapshotRecipe {
+                version: FORMAT_VERSION,
+                kind: SnapshotKind::Blob,
+                total_bytes: data.len() as u64,
+                content_blake3: content_blake3.clone(),
+                entries: vec![SnapshotFileEntry {
+                    rel_path: String::new(),
+                    size: data.len() as u64,
+                    mode: 0o644,
+                    file_blake3: content_blake3,
+                    chunks: chunk_ids,
+                }],
+                created_at_epoch_ms: now,
+                tags: tags.clone(),
+                merkle_root: None,
+            };
+            let merkle_root = bytes_to_hex(&compute_snapshot_merkle_root(&recipe)?);
+            recipe.merkle_root = Some(merkle_root.clone());
+            prepared.push((recipe, chunk_count, merkle_root));
+        }
+
+        let new_packs = staging.finish(&NoopCrashHook)?;
+
+        let mut ids = Vec::with_capacity(prepared.len());
+        let mut metas = Vec::with_capacity(prepared.len());
+        for (recipe, chunk_count, merkle_root) in prepared {
+            let total_bytes = recipe.total_bytes;
+            let snap_id = persist_snapshot_recipe(&self.root, &recipe, &NoopCrashHook)?;
+            ids.push(snap_id);
+            metas.push(SnapshotMeta {
+                id: snap_id,
+                kind: SnapshotKind::Blob,
+                total_bytes,
+                chunk_count,
+                file_count: 1,
+                created_at_epoch_ms: now,
+                tags: tags.clone(),
+                merkle_root: Some(merkle_root),
+            });
+        }
+
+        self.commit_snapshots_manifest(next_manifest, new_packs, metas, &NoopCrashHook)?;
+        Ok(ids)
+    }
+
     /// Stream a reader through [`StreamChunker`] and commit as a single-blob snapshot.
     pub fn put_reader<R: Read>(
         &mut self,
@@ -555,7 +638,21 @@ impl CasStore {
     pub fn get_bytes(&mut self, snap_id: &SnapshotId) -> Result<Vec<u8>> {
         let _lock = RepoLock::shared(&self.lock_path())?;
         self.reload_if_needed()?;
+        self.read_blob_unlocked(snap_id)
+    }
 
+    /// Reconstruct multiple single-blob snapshots under a single shared lock acquisition.
+    pub fn get_bytes_batch(&mut self, snap_ids: &[SnapshotId]) -> Result<Vec<Vec<u8>>> {
+        let _lock = RepoLock::shared(&self.lock_path())?;
+        self.reload_if_needed()?;
+        let mut out = Vec::with_capacity(snap_ids.len());
+        for snap_id in snap_ids {
+            out.push(self.read_blob_unlocked(snap_id)?);
+        }
+        Ok(out)
+    }
+
+    fn read_blob_unlocked(&self, snap_id: &SnapshotId) -> Result<Vec<u8>> {
         if !self.manifest.snapshots.iter().any(|s| &s.id == snap_id) {
             return Err(Error::SnapshotNotFound(snap_id.to_hex()));
         }
@@ -1236,9 +1333,19 @@ impl CasStore {
 
     pub(crate) fn commit_snapshot_manifest(
         &mut self,
-        mut next_manifest: Manifest,
+        next_manifest: Manifest,
         new_packs: Vec<(PackMeta, PackReader)>,
         snap_meta: SnapshotMeta,
+        hook: &dyn CrashHook,
+    ) -> Result<()> {
+        self.commit_snapshots_manifest(next_manifest, new_packs, vec![snap_meta], hook)
+    }
+
+    fn commit_snapshots_manifest(
+        &mut self,
+        mut next_manifest: Manifest,
+        new_packs: Vec<(PackMeta, PackReader)>,
+        snap_metas: Vec<SnapshotMeta>,
         hook: &dyn CrashHook,
     ) -> Result<()> {
         next_manifest.generation = next_manifest
@@ -1248,8 +1355,10 @@ impl CasStore {
         for (pmeta, _) in &new_packs {
             next_manifest.packs.push(pmeta.clone());
         }
-        if !next_manifest.snapshots.iter().any(|s| s.id == snap_meta.id) {
-            next_manifest.snapshots.push(snap_meta);
+        for snap_meta in snap_metas {
+            if !next_manifest.snapshots.iter().any(|s| s.id == snap_meta.id) {
+                next_manifest.snapshots.push(snap_meta);
+            }
         }
 
         let old_mname = self.loaded_manifest_filename.clone();
