@@ -1,11 +1,15 @@
 mod bench;
+mod diagnostics;
 
 use clap::{Parser, Subcommand};
 use fastcdc_cas_core::{
-    active_backend, CasStore, ChunkerConfig, GcPolicy, SnapshotId, StoreConfig,
+    active_backend, scrub_pack_file, CasStore, ChunkerConfig, GcPolicy, ImportOptions,
+    RepackPolicy, ScrubConfig, SnapshotId, StandaloneScrubOptions, StoreConfig,
+    DEFAULT_MAX_IMPORT_BYTES, DEFAULT_MAX_SCRUB_PACK_BYTES, DEFAULT_MAX_SCRUB_PACK_ENTRIES,
 };
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -82,11 +86,101 @@ enum Commands {
         json: bool,
     },
 
-    /// Run crash-safe Roaring-bitmap mark-sweep and pack-compaction GC.
+    /// Run crash-safe Roaring-bitmap mark-sweep and pack-compaction GC (or --dry-run plan).
     Gc {
         repo: PathBuf,
         #[arg(long, default_value_t = 0.25)]
         repack_threshold: f64,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compact, coalesce small packs, and optionally recompress chunks with the active dictionary.
+    Repack {
+        repo: PathBuf,
+        #[arg(long)]
+        target_pack_bytes: Option<u64>,
+        #[arg(long, default_value_t = 0.5)]
+        min_fill_ratio: f64,
+        #[arg(long, default_value_t = 0.25)]
+        repack_threshold: f64,
+        #[arg(long)]
+        recompress_dict: bool,
+        #[arg(long)]
+        max_bytes_budget: Option<u64>,
+        #[arg(long)]
+        no_sweep: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compute a semantic file- and chunk-level diff between two snapshots.
+    Diff {
+        repo: PathBuf,
+        base_snapshot_id: String,
+        target_snapshot_id: String,
+        /// Maximum file diff entries displayed (`0` = unlimited).
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run parallel non-short-circuiting repository scrub or bounded standalone packfile scrub.
+    Scrub {
+        /// Repository path (omit when scrubbing a standalone pack via `--pack-file`).
+        repo: Option<PathBuf>,
+        /// Standalone untrusted `.pack` file path (never uses `mmap`).
+        #[arg(long)]
+        pack_file: Option<PathBuf>,
+        #[arg(long)]
+        deep: bool,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        #[arg(long)]
+        no_orphans: bool,
+        #[arg(long, default_value_t = 1024)]
+        max_findings: usize,
+        #[arg(long, default_value_t = DEFAULT_MAX_SCRUB_PACK_BYTES)]
+        max_pack_bytes: u64,
+        /// Entry-count budget for `--pack-file` (`0` = unlimited).
+        #[arg(long, default_value_t = DEFAULT_MAX_SCRUB_PACK_ENTRIES)]
+        max_pack_entries: u32,
+        /// Optional repository supplying verified dictionaries for `--pack-file`.
+        #[arg(long = "repo")]
+        dict_repo: Option<PathBuf>,
+        /// Optional dictionary `<id>:<path>` for `--pack-file` (repeatable).
+        #[arg(long = "dict")]
+        dicts: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Export a snapshot as a self-certifying portable full or incremental delta bundle.
+    Export {
+        repo: PathBuf,
+        snapshot_id: String,
+        out_file: PathBuf,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Import a full or incremental delta bundle into a repository.
+    Import {
+        repo: PathBuf,
+        bundle_file: PathBuf,
+        /// Optional pinned SnapshotId authenticated before reading recipe/frames.
+        #[arg(long)]
+        expect: Option<String>,
+        /// Cumulative raw chunk byte limit (`0` = explicit unlimited; default 4 GiB).
+        #[arg(long, default_value_t = DEFAULT_MAX_IMPORT_BYTES)]
+        max_total_bytes: u64,
         #[arg(long)]
         json: bool,
     },
@@ -100,11 +194,20 @@ enum Commands {
         json: bool,
     },
 
-    /// Inspect repository storage statistics and packfiles.
+    /// Inspect repository storage statistics, packfiles, dictionaries, or Merkle roots.
     Inspect {
         repo: PathBuf,
         #[arg(long)]
         pack: Option<u64>,
+        #[arg(long)]
+        chunks: bool,
+        /// Maximum chunk entries shown with `--pack <id> --chunks` (`0` = unlimited).
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        #[arg(long)]
+        dicts: bool,
+        #[arg(long)]
+        merkle: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -137,6 +240,11 @@ enum Commands {
     },
 }
 
+enum CommandOutcome {
+    Ok,
+    FailedStatus,
+}
+
 fn parse_tags(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
     let mut map = BTreeMap::new();
     for item in raw {
@@ -148,10 +256,21 @@ fn parse_tags(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
     Ok(map)
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+fn emit_json<T: serde::Serialize>(val: &T) -> Result<(), String> {
+    diagnostics::ignore_broken_pipe(diagnostics::write_json_stdout(val))
+}
+
+fn emit_line(line: &str) -> Result<(), String> {
+    diagnostics::ignore_broken_pipe(diagnostics::write_stdout_line(line))
+}
+
+fn run(cli: Cli) -> Result<CommandOutcome, String> {
     match cli.command {
         Commands::Info => {
-            println!("active_simd_backend={}", active_backend().as_str());
+            emit_line(&format!(
+                "active_simd_backend={}",
+                active_backend().as_str()
+            ))?;
         }
         Commands::Init {
             repo,
@@ -170,7 +289,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 pack_target_bytes,
             };
             CasStore::create(&repo, cfg).map_err(|e| e.to_string())?;
-            println!("initialized repository at {}", repo.display());
+            emit_line(&format!("initialized repository at {}", repo.display()))?;
         }
         Commands::Snapshot {
             repo,
@@ -198,16 +317,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Err(format!("unsupported source path {}", path.display()));
             };
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "snapshot_id": snap_id.to_hex(),
-                        "kind": kind,
-                    }))
-                    .unwrap()
-                );
+                emit_json(&serde_json::json!({
+                    "snapshot_id": snap_id.to_hex(),
+                    "kind": kind,
+                }))?;
             } else {
-                println!("{} ({})", snap_id.to_hex(), kind);
+                emit_line(&format!("{} ({})", snap_id.to_hex(), kind))?;
             }
         }
         Commands::Restore {
@@ -229,30 +344,30 @@ fn run(cli: Cli) -> Result<(), String> {
                         .restore_directory(&id, &dest)
                         .map_err(|e| e.to_string())?;
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&rstats).unwrap());
+                        emit_json(&rstats)?;
                     } else {
-                        println!(
+                        emit_line(&format!(
                             "restored {} files ({} bytes) to {}",
                             rstats.files_restored,
                             rstats.bytes_restored,
                             dest.display()
-                        );
+                        ))?;
                     }
                 }
                 fastcdc_cas_core::SnapshotKind::Blob => {
                     let bytes = store.get_bytes(&id).map_err(|e| e.to_string())?;
                     fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
                     if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "snapshot_id": id.to_hex(),
-                                "bytes_restored": bytes.len(),
-                            }))
-                            .unwrap()
-                        );
+                        emit_json(&serde_json::json!({
+                            "snapshot_id": id.to_hex(),
+                            "bytes_restored": bytes.len(),
+                        }))?;
                     } else {
-                        println!("restored {} bytes to {}", bytes.len(), dest.display());
+                        emit_line(&format!(
+                            "restored {} bytes to {}",
+                            bytes.len(),
+                            dest.display()
+                        ))?;
                     }
                 }
             }
@@ -261,25 +376,57 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut store = CasStore::open(&repo).map_err(|e| e.to_string())?;
             let snaps = store.list_snapshots().map_err(|e| e.to_string())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&snaps).unwrap());
+                emit_json(&snaps)?;
             } else {
-                for s in snaps {
-                    println!(
-                        "{}  {:?}  files={}  chunks={}  bytes={}",
-                        s.id.to_hex(),
-                        s.kind,
-                        s.file_count,
-                        s.chunk_count,
-                        s.total_bytes
-                    );
-                }
+                let stdout = io::stdout();
+                let mut w = BufWriter::new(stdout.lock());
+                let res = (|| -> io::Result<()> {
+                    for s in snaps {
+                        if s.tags.is_empty() {
+                            writeln!(
+                                w,
+                                "{}  {:?}  files={}  chunks={}  bytes={}",
+                                s.id.to_hex(),
+                                s.kind,
+                                s.file_count,
+                                s.chunk_count,
+                                s.total_bytes
+                            )?;
+                        } else {
+                            let tags_str = s
+                                .tags
+                                .iter()
+                                .map(|(k, v)| {
+                                    format!(
+                                        "{}={}",
+                                        diagnostics::sanitize_terminal_str(k),
+                                        diagnostics::sanitize_terminal_str(v)
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            writeln!(
+                                w,
+                                "{}  {:?}  files={}  chunks={}  bytes={}  tags=[{}]",
+                                s.id.to_hex(),
+                                s.kind,
+                                s.file_count,
+                                s.chunk_count,
+                                s.total_bytes,
+                                tags_str
+                            )?;
+                        }
+                    }
+                    w.flush()
+                })();
+                diagnostics::ignore_broken_pipe(res)?;
             }
         }
         Commands::Rm { repo, snapshot_id } => {
             let id = SnapshotId::from_hex(&snapshot_id).map_err(|e| e.to_string())?;
             let mut store = CasStore::open(&repo).map_err(|e| e.to_string())?;
             store.delete_snapshot(&id).map_err(|e| e.to_string())?;
-            println!("removed snapshot {}", id.to_hex());
+            emit_line(&format!("removed snapshot {}", id.to_hex()))?;
         }
         Commands::TrainDict {
             repo,
@@ -292,81 +439,316 @@ fn run(cli: Cli) -> Result<(), String> {
                 .train_dictionary(max_samples, dict_size)
                 .map_err(|e| e.to_string())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&meta).unwrap());
+                emit_json(&meta)?;
             } else {
-                println!(
+                emit_line(&format!(
                     "trained dict id={} size={}B samples={} blake3={}",
                     meta.id, meta.size_bytes, meta.sample_count, meta.blake3
-                );
+                ))?;
             }
         }
         Commands::Gc {
             repo,
             repack_threshold,
+            dry_run,
             json,
         } => {
             let mut store = CasStore::open(&repo).map_err(|e| e.to_string())?;
+            let policy = GcPolicy { repack_threshold };
+            if dry_run {
+                let plan = store.plan_gc(policy).map_err(|e| e.to_string())?;
+                if json {
+                    emit_json(&plan)?;
+                } else {
+                    diagnostics::ignore_broken_pipe(diagnostics::print_gc_plan(&plan))?;
+                }
+            } else {
+                let stats = store.gc(policy).map_err(|e| e.to_string())?;
+                if json {
+                    emit_json(&stats)?;
+                } else {
+                    emit_line(&format!(
+                        "GC live_chunks={} dead_chunks={} kept={} repacked={} created={} deleted={} reclaimed={}B",
+                        stats.live_chunks,
+                        stats.dead_chunks,
+                        stats.packs_kept,
+                        stats.packs_repacked,
+                        stats.packs_created,
+                        stats.packs_deleted,
+                        stats.bytes_reclaimed
+                    ))?;
+                }
+            }
+        }
+        Commands::Repack {
+            repo,
+            target_pack_bytes,
+            min_fill_ratio,
+            repack_threshold,
+            recompress_dict,
+            max_bytes_budget,
+            no_sweep,
+            dry_run,
+            json,
+        } => {
+            let mut store = CasStore::open(&repo).map_err(|e| e.to_string())?;
+            let policy = RepackPolicy {
+                target_pack_bytes,
+                min_pack_fill_ratio: min_fill_ratio,
+                repack_threshold,
+                recompress_with_active_dict: recompress_dict,
+                max_bytes_budget,
+                sweep_orphans: !no_sweep,
+            };
+            if dry_run {
+                let plan = store.plan_repack(policy).map_err(|e| e.to_string())?;
+                if json {
+                    emit_json(&plan)?;
+                } else {
+                    diagnostics::ignore_broken_pipe(diagnostics::print_repack_plan(&plan))?;
+                }
+            } else {
+                let stats = store.repack(policy).map_err(|e| e.to_string())?;
+                if json {
+                    emit_json(&stats)?;
+                } else {
+                    diagnostics::ignore_broken_pipe(diagnostics::print_repack_stats(&stats))?;
+                }
+            }
+        }
+        Commands::Diff {
+            repo,
+            base_snapshot_id,
+            target_snapshot_id,
+            limit,
+            json,
+        } => {
+            let base_id = SnapshotId::from_hex(&base_snapshot_id).map_err(|e| e.to_string())?;
+            let target_id = SnapshotId::from_hex(&target_snapshot_id).map_err(|e| e.to_string())?;
+            let mut store = CasStore::open(&repo).map_err(|e| e.to_string())?;
+            let diff = store
+                .diff_snapshots(&base_id, &target_id)
+                .map_err(|e| e.to_string())?;
+            let bounded = diagnostics::BoundedSnapshotDiff::from_diff(diff, limit);
+            if json {
+                emit_json(&bounded)?;
+            } else {
+                diagnostics::ignore_broken_pipe(diagnostics::print_diff(&bounded))?;
+            }
+        }
+        Commands::Scrub {
+            repo,
+            pack_file,
+            deep,
+            threads,
+            no_orphans,
+            max_findings,
+            max_pack_bytes,
+            max_pack_entries,
+            dict_repo,
+            dicts,
+            json,
+        } => {
+            if let Some(pack_path) = pack_file {
+                if repo.is_some() {
+                    return Err(
+                        "pass either positional <repo> OR --pack-file <path> (use --repo <repo> to load dicts for --pack-file)"
+                            .into(),
+                    );
+                }
+                let dict_map = diagnostics::load_standalone_dicts(dict_repo.as_deref(), &dicts)?;
+                let opts = StandaloneScrubOptions {
+                    deep,
+                    max_findings,
+                    max_pack_bytes,
+                    max_pack_entries: if max_pack_entries == 0 {
+                        None
+                    } else {
+                        Some(max_pack_entries)
+                    },
+                    allow_missing_dict_warning: true,
+                };
+                let result = scrub_pack_file(&pack_path, &dict_map, opts);
+                let ok = result.ok;
+                let write_res = if json {
+                    diagnostics::write_json_stdout(&result)
+                } else {
+                    diagnostics::print_pack_scrub_result(&result)
+                };
+                diagnostics::ignore_broken_pipe(write_res)?;
+                // Derive exit code strictly from `result.ok`, independent of BrokenPipe!
+                return Ok(if ok {
+                    CommandOutcome::Ok
+                } else {
+                    CommandOutcome::FailedStatus
+                });
+            }
+
+            let Some(repo_path) = repo else {
+                return Err("either <repo> or --pack-file <path> is required".into());
+            };
+            let mut store = CasStore::open(&repo_path).map_err(|e| e.to_string())?;
+            let cfg = ScrubConfig {
+                deep,
+                threads,
+                check_orphans: !no_orphans,
+                max_findings,
+            };
+            let report = store.scrub(cfg).map_err(|e| e.to_string())?;
+            let ok = report.ok;
+            let write_res = if json {
+                diagnostics::write_json_stdout(&report)
+            } else {
+                diagnostics::print_scrub_report(&report)
+            };
+            diagnostics::ignore_broken_pipe(write_res)?;
+            // Derive exit code strictly from `report.ok`, independent of BrokenPipe!
+            return Ok(if ok {
+                CommandOutcome::Ok
+            } else {
+                CommandOutcome::FailedStatus
+            });
+        }
+        Commands::Export {
+            repo,
+            snapshot_id,
+            out_file,
+            base,
+            json,
+        } => {
+            let snap_id = SnapshotId::from_hex(&snapshot_id).map_err(|e| e.to_string())?;
+            let base_id = match base {
+                Some(b) => Some(SnapshotId::from_hex(&b).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let mut store = CasStore::open(&repo).map_err(|e| e.to_string())?;
+            let stats = diagnostics::export_bundle_atomic(
+                &mut store,
+                &snap_id,
+                base_id.as_ref(),
+                &out_file,
+            )?;
+            if json {
+                emit_json(&stats)?;
+            } else {
+                emit_line(&format!(
+                    "exported snapshot {} -> {} ({}B, chunks={}, skipped_base={}, reencoded_portable={})",
+                    stats.snapshot_id,
+                    out_file.display(),
+                    stats.stream_bytes,
+                    stats.chunks_exported,
+                    stats.chunks_skipped_from_base,
+                    stats.chunks_reencoded_portable
+                ))?;
+            }
+        }
+        Commands::Import {
+            repo,
+            bundle_file,
+            expect,
+            max_total_bytes,
+            json,
+        } => {
+            let expected_snapshot_id = match expect {
+                Some(hex) => Some(SnapshotId::from_hex(&hex).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let opts = ImportOptions {
+                expected_snapshot_id,
+                max_total_bytes: if max_total_bytes == 0 {
+                    None
+                } else {
+                    Some(max_total_bytes)
+                },
+            };
+            let mut store = CasStore::open(&repo).map_err(|e| e.to_string())?;
+            let file = fs::File::open(&bundle_file).map_err(|e| e.to_string())?;
+            let br = BufReader::with_capacity(256 * 1024, file);
             let stats = store
-                .gc(GcPolicy { repack_threshold })
+                .import_snapshot_stream(br, opts)
                 .map_err(|e| e.to_string())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&stats).unwrap());
+                emit_json(&stats)?;
             } else {
-                println!(
-                    "GC live_chunks={} dead_chunks={} kept={} repacked={} created={} deleted={} reclaimed={}B",
-                    stats.live_chunks,
-                    stats.dead_chunks,
-                    stats.packs_kept,
-                    stats.packs_repacked,
+                emit_line(&format!(
+                    "imported snapshot {} (imported={}, reused={}, packs_created={}, stream={}B, merkle={})",
+                    stats.snapshot_id,
+                    stats.chunks_imported,
+                    stats.chunks_reused_existing,
                     stats.packs_created,
-                    stats.packs_deleted,
-                    stats.bytes_reclaimed
-                );
+                    stats.stream_bytes,
+                    stats.merkle_root
+                ))?;
             }
         }
         Commands::Verify { repo, deep, json } => {
             let mut store = CasStore::open(&repo).map_err(|e| e.to_string())?;
             let report = store.verify(deep).map_err(|e| e.to_string())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                emit_json(&report)?;
             } else {
-                println!(
+                emit_line(&format!(
                     "OK gen={} packs={} dicts={} snapshots={} deep_chunks={}",
                     report.generation,
                     report.packs_verified,
                     report.dicts_verified,
                     report.snapshots_verified,
                     report.chunks_deep_verified
-                );
+                ))?;
             }
         }
-        Commands::Inspect { repo, pack, json } => {
+        Commands::Inspect {
+            repo,
+            pack,
+            chunks,
+            limit,
+            dicts,
+            merkle,
+            json,
+        } => {
             let mut store = CasStore::open(&repo).map_err(|e| e.to_string())?;
             if let Some(pid) = pack {
-                let packs = store.list_packs().map_err(|e| e.to_string())?;
-                let pm = packs
-                    .into_iter()
-                    .find(|p| p.pack_id == pid)
-                    .ok_or_else(|| format!("pack {pid} not found"))?;
+                let chunk_limit = if chunks { Some(limit) } else { None };
+                let ins = store
+                    .inspect_pack(pid, chunk_limit)
+                    .map_err(|e| e.to_string())?;
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&pm).unwrap());
+                    emit_json(&ins)?;
                 } else {
-                    println!(
-                        "pack {} file={} entries={} bytes={} raw={} blake3={}",
-                        pm.pack_id,
-                        pm.filename,
-                        pm.entry_count,
-                        pm.file_bytes,
-                        pm.raw_bytes,
-                        pm.index_blake3
-                    );
+                    diagnostics::ignore_broken_pipe(diagnostics::print_pack_inspection(&ins))?;
+                }
+            } else if dicts {
+                let active_id = store.active_dict_id().map_err(|e| e.to_string())?;
+                let list = store.list_dictionaries().map_err(|e| e.to_string())?;
+                if json {
+                    emit_json(&serde_json::json!({
+                        "active_dict_id": active_id,
+                        "dictionaries": list,
+                    }))?;
+                } else {
+                    diagnostics::ignore_broken_pipe(diagnostics::print_dictionaries(
+                        active_id, &list,
+                    ))?;
+                }
+            } else if let Some(snap_hex) = merkle {
+                let snap_id = SnapshotId::from_hex(&snap_hex).map_err(|e| e.to_string())?;
+                let root = store
+                    .snapshot_merkle_root(&snap_id)
+                    .map_err(|e| e.to_string())?;
+                if json {
+                    emit_json(&serde_json::json!({
+                        "snapshot_id": snap_id.to_hex(),
+                        "merkle_root": root,
+                    }))?;
+                } else {
+                    emit_line(&root)?;
                 }
             } else {
                 let stats = store.stats().map_err(|e| e.to_string())?;
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&stats).unwrap());
+                    emit_json(&stats)?;
                 } else {
-                    println!(
+                    emit_line(&format!(
                         "gen={} snapshots={} packs={} chunks={} logical={}B disk={}B dedup={:.2}x",
                         stats.generation,
                         stats.snapshot_count,
@@ -375,7 +757,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         stats.logical_bytes,
                         stats.total_disk_bytes,
                         stats.dedup_ratio
-                    );
+                    ))?;
                 }
             }
         }
@@ -390,49 +772,58 @@ fn run(cli: Cli) -> Result<(), String> {
             if chunk_only {
                 let report = bench::run_chunk_bench(chunk_bench_mb, runs);
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    emit_json(&report)?;
                 } else {
-                    println!(
-                        "FastCDC Chunking Benchmark (active={}, {} MiB PRNG, {}/{}/{} NC=2)",
-                        report.active_backend,
-                        chunk_bench_mb,
-                        report.config.min_size,
-                        report.config.avg_size,
-                        report.config.max_size,
-                    );
-                    for r in &report.backends {
-                        println!(
-                            "  {:<6}  {:>6.2} GB/s  ({:.4}s)  chunks={}  mean={:.0}B  CV={:.3}  checksum={}",
-                            r.backend,
-                            r.median_gb_per_sec,
-                            r.median_secs,
-                            r.chunk_count,
-                            r.mean_chunk_bytes,
-                            r.cv,
-                            r.cut_checksum
-                        );
-                    }
+                    let stdout = io::stdout();
+                    let mut w = BufWriter::new(stdout.lock());
+                    let res = (|| -> io::Result<()> {
+                        writeln!(
+                            w,
+                            "FastCDC Chunking Benchmark (active={}, {} MiB PRNG, {}/{}/{} NC=2)",
+                            report.active_backend,
+                            chunk_bench_mb,
+                            report.config.min_size,
+                            report.config.avg_size,
+                            report.config.max_size,
+                        )?;
+                        for r in &report.backends {
+                            writeln!(
+                                w,
+                                "  {:<6}  {:>6.2} GB/s  ({:.4}s)  chunks={}  mean={:.0}B  CV={:.3}  checksum={}",
+                                r.backend,
+                                r.median_gb_per_sec,
+                                r.median_secs,
+                                r.chunk_count,
+                                r.mean_chunk_bytes,
+                                r.cv,
+                                r.cut_checksum
+                            )?;
+                        }
+                        w.flush()
+                    })();
+                    diagnostics::ignore_broken_pipe(res)?;
                 }
             } else {
                 let report =
                     bench::run_full_bench(versions, chunk_bench_mb, runs, corpus_dir.as_deref())?;
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    emit_json(&report)?;
                 } else {
                     bench::print_human_report(&report);
                 }
             }
         }
     }
-    Ok(())
+    Ok(CommandOutcome::Ok)
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(CommandOutcome::Ok) => ExitCode::SUCCESS,
+        Ok(CommandOutcome::FailedStatus) => ExitCode::FAILURE,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            let _ = writeln!(io::stderr(), "error: {msg}");
             ExitCode::FAILURE
         }
     }

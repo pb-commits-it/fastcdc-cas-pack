@@ -45,7 +45,9 @@ pub use scrub::{
     ScrubSeverity, StandaloneScrubOptions, DEFAULT_MAX_SCRUB_PACK_BYTES,
     DEFAULT_MAX_SCRUB_PACK_ENTRIES, MAX_SCRUB_THREADS,
 };
-pub use store::{CasStore, RestoreStats, StoreConfig, StoreStats, VerifyReport};
+pub use store::{
+    CasStore, PackCodecCounts, PackInspection, RestoreStats, StoreConfig, StoreStats, VerifyReport,
+};
 
 /// Maximum permitted raw chunk size (16 MiB).
 pub const MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;

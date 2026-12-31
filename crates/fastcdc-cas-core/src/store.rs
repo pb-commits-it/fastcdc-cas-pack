@@ -19,7 +19,9 @@ use crate::manifest::{
 use crate::merkle::{
     compute_snapshot_merkle_root, FileChangeKind, FileDiffEntry, MerkleProof, SnapshotDiff,
 };
-use crate::pack::{PackReader, PackWriter, DEFAULT_MAX_WRITE_PACK_ENTRIES};
+use crate::pack::{
+    Codec, PackIndexEntry, PackReader, PackWriter, DEFAULT_MAX_WRITE_PACK_ENTRIES, PACK_HEADER_LEN,
+};
 use crate::scrub::{scrub_repository, ScrubConfig, ScrubReport};
 use crate::{Error, Result, MAX_DICT_SIZE, MAX_METADATA_SIZE};
 use serde::{Deserialize, Serialize};
@@ -84,6 +86,33 @@ pub struct VerifyReport {
     pub dicts_verified: usize,
     pub snapshots_verified: usize,
     pub chunks_deep_verified: usize,
+}
+
+/// Per-codec entry count breakdown for an inspected packfile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackCodecCounts {
+    pub raw: usize,
+    pub zstd: usize,
+    pub zstd_dict: usize,
+}
+
+/// Detailed structural inspection of an active packfile returned by [`CasStore::inspect_pack`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackInspection {
+    pub pack_id: u64,
+    pub filename: String,
+    pub created_seq: u64,
+    pub entry_count: u32,
+    pub file_bytes: u64,
+    pub payload_bytes: u64,
+    pub raw_bytes: u64,
+    pub index_offset: u64,
+    pub fanout_offset: u64,
+    pub index_blake3: String,
+    pub codec_counts: PackCodecCounts,
+    pub entries_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<PackIndexEntry>>,
 }
 
 /// Repository storage statistics returned by [`CasStore::stats`].
@@ -1296,6 +1325,96 @@ impl CasStore {
         let _lock = RepoLock::shared(&self.lock_path())?;
         self.reload_if_needed()?;
         Ok(self.manifest.packs.clone())
+    }
+
+    /// Return metadata for all retained dictionaries in the latest manifest.
+    pub fn list_dictionaries(&mut self) -> Result<Vec<DictionaryMeta>> {
+        let _lock = RepoLock::shared(&self.lock_path())?;
+        self.reload_if_needed()?;
+        Ok(self.manifest.dictionaries.clone())
+    }
+
+    /// Return the currently active dictionary ID, if any.
+    pub fn active_dict_id(&mut self) -> Result<Option<u32>> {
+        let _lock = RepoLock::shared(&self.lock_path())?;
+        self.reload_if_needed()?;
+        Ok(self.manifest.active_dict_id)
+    }
+
+    /// Return a read-only snapshot of all verified prepared dictionaries in this repository.
+    pub fn load_prepared_dictionaries(&mut self) -> Result<HashMap<u32, PreparedDict>> {
+        let _lock = RepoLock::shared(&self.lock_path())?;
+        self.reload_if_needed()?;
+        Ok(self.dicts.clone())
+    }
+
+    /// Inspect an active packfile's geometry, codec breakdown, and optional bounded chunk table.
+    ///
+    /// - `chunk_limit == None`: omit `entries` (`entries: None`, `entries_truncated: false`).
+    /// - `chunk_limit == Some(0)`: include all entries (`entries_truncated: false`).
+    /// - `chunk_limit == Some(n)`: include at most `n` entries, setting `entries_truncated` if more exist.
+    pub fn inspect_pack(
+        &mut self,
+        pack_id: u64,
+        chunk_limit: Option<usize>,
+    ) -> Result<PackInspection> {
+        let _lock = RepoLock::shared(&self.lock_path())?;
+        self.reload_if_needed()?;
+
+        let pmeta = self
+            .manifest
+            .packs
+            .iter()
+            .find(|p| p.pack_id == pack_id)
+            .ok_or_else(|| Error::InvalidConfig(format!("pack {pack_id} not found")))?
+            .clone();
+        let reader = self
+            .packs
+            .get(&pack_id)
+            .ok_or_else(|| Error::Corruption(format!("active pack {pack_id} not loaded")))?;
+
+        let mut codec_counts = PackCodecCounts::default();
+        let mut entries_vec = match chunk_limit {
+            None => None,
+            Some(0) => Some(Vec::with_capacity(reader.entry_count() as usize)),
+            Some(lim) => Some(Vec::with_capacity(lim.min(reader.entry_count() as usize))),
+        };
+        let mut entries_truncated = false;
+
+        for (_, entry) in reader.iter_entries() {
+            match entry.codec {
+                Codec::Raw => codec_counts.raw += 1,
+                Codec::Zstd => codec_counts.zstd += 1,
+                Codec::ZstdDict => codec_counts.zstd_dict += 1,
+            }
+            if let Some(ref mut vec) = entries_vec {
+                let lim = chunk_limit.unwrap_or(0);
+                if lim == 0 || vec.len() < lim {
+                    vec.push(entry);
+                } else {
+                    entries_truncated = true;
+                }
+            }
+        }
+
+        let index_offset = reader.index_offset() as u64;
+        let payload_bytes = index_offset.saturating_sub(PACK_HEADER_LEN as u64);
+
+        Ok(PackInspection {
+            pack_id: pmeta.pack_id,
+            filename: pmeta.filename,
+            created_seq: reader.created_seq(),
+            entry_count: reader.entry_count(),
+            file_bytes: reader.file_bytes() as u64,
+            payload_bytes,
+            raw_bytes: pmeta.raw_bytes,
+            index_offset,
+            fanout_offset: reader.fanout_offset() as u64,
+            index_blake3: bytes_to_hex(reader.index_blake3()),
+            codec_counts,
+            entries_truncated,
+            entries: entries_vec,
+        })
     }
 
     pub(crate) fn chunk_raw_len_unlocked(&self, id: &ChunkId) -> Result<u64> {
