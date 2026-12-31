@@ -14,7 +14,7 @@
 
 use crate::fsync::{generate_nonce, sync_dir, CrashHook, CrashPoint, NoopCrashHook, RepoLock};
 use crate::manifest::{pack_filename, snapshot_filename, PackMeta};
-use crate::pack::{Codec, PackReader, PackWriter};
+use crate::pack::{Codec, PackReader, PackWriter, DEFAULT_MAX_WRITE_PACK_ENTRIES};
 use crate::store::{
     compute_total_disk_bytes, load_snapshot_recipe, open_packs_and_dicts, read_current_pointer,
     write_manifest_and_swap_current, CasStore,
@@ -330,7 +330,9 @@ impl CasStore {
                     let w = current_writer.as_mut().expect("compaction writer active");
                     w.add_precompressed_chunk(entry, stored)?;
 
-                    if w.payload_bytes() >= next_manifest.pack_target_bytes {
+                    if w.payload_bytes() >= next_manifest.pack_target_bytes
+                        || w.entry_count() >= DEFAULT_MAX_WRITE_PACK_ENTRIES
+                    {
                         let sealed = current_writer.take().unwrap();
                         let (meta, _reader) = seal_compacted_pack(sealed, hook)?;
                         compacted_metas.push(meta);

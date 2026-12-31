@@ -11,6 +11,7 @@ pub mod manifest;
 pub mod merkle;
 pub mod pack;
 pub mod repack;
+pub mod scrub;
 pub mod store;
 
 pub use bundle::{ExportStats, ImportOptions, ImportStats, DEFAULT_MAX_IMPORT_BYTES};
@@ -34,8 +35,16 @@ pub use merkle::{
     compute_chunks_merkle_root, compute_entry_leaf, compute_snapshot_merkle_root, FileChangeKind,
     FileDiffEntry, MerkleProof, SnapshotDiff,
 };
-pub use pack::{Codec, PackIndexEntry, PackReader, PackSummary, PackWriter};
+pub use pack::{
+    ChunkVerifyFailure, Codec, PackBytesReader, PackIndexEntry, PackReader, PackSummary,
+    PackWriter, DEFAULT_MAX_WRITE_PACK_ENTRIES,
+};
 pub use repack::{GcPlan, PackPlanAction, PackPlanEntry, RepackPlan, RepackPolicy, RepackStats};
+pub use scrub::{
+    scrub_pack_file, PackScrubResult, ScrubCategory, ScrubConfig, ScrubFinding, ScrubReport,
+    ScrubSeverity, StandaloneScrubOptions, DEFAULT_MAX_SCRUB_PACK_BYTES,
+    DEFAULT_MAX_SCRUB_PACK_ENTRIES, MAX_SCRUB_THREADS,
+};
 pub use store::{CasStore, RestoreStats, StoreConfig, StoreStats, VerifyReport};
 
 /// Maximum permitted raw chunk size (16 MiB).

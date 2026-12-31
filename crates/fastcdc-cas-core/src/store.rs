@@ -19,7 +19,8 @@ use crate::manifest::{
 use crate::merkle::{
     compute_snapshot_merkle_root, FileChangeKind, FileDiffEntry, MerkleProof, SnapshotDiff,
 };
-use crate::pack::{PackReader, PackWriter};
+use crate::pack::{PackReader, PackWriter, DEFAULT_MAX_WRITE_PACK_ENTRIES};
+use crate::scrub::{scrub_repository, ScrubConfig, ScrubReport};
 use crate::{Error, Result, MAX_DICT_SIZE, MAX_METADATA_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1160,6 +1161,11 @@ impl CasStore {
         })
     }
 
+    /// Run a parallel, non-short-circuiting integrity scrub across the entire repository.
+    pub fn scrub(&mut self, config: ScrubConfig) -> Result<ScrubReport> {
+        scrub_repository(&self.root, config)
+    }
+
     /// Inspect repository statistics (including total on-disk bytes across all metadata & packs).
     pub fn stats(&mut self) -> Result<StoreStats> {
         let _lock = RepoLock::shared(&self.lock_path())?;
@@ -1321,7 +1327,9 @@ impl<'a> PackStaging<'a> {
         let writer = self.current.as_mut().expect("pack writer initialized");
         writer.add_chunk(id, plaintext, self.manifest.compression_level, active_dict)?;
 
-        if writer.payload_bytes() >= self.manifest.pack_target_bytes {
+        if writer.payload_bytes() >= self.manifest.pack_target_bytes
+            || writer.entry_count() >= DEFAULT_MAX_WRITE_PACK_ENTRIES
+        {
             self.seal_current(hook)?;
         }
         Ok(())

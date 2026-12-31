@@ -4,7 +4,7 @@
 use crate::fsync::{CrashHook, NoopCrashHook, RepoLock};
 use crate::gc::{execute_unlink_list, seal_compacted_pack, GcPolicy, ReachabilityMark, SweepKind};
 use crate::manifest::PackMeta;
-use crate::pack::{Codec, PackWriter, PACK_ENTRY_LEN};
+use crate::pack::{Codec, PackWriter, DEFAULT_MAX_WRITE_PACK_ENTRIES, PACK_ENTRY_LEN};
 use crate::store::{
     compute_total_disk_bytes, open_packs_and_dicts, write_manifest_and_swap_current, CasStore,
 };
@@ -432,7 +432,9 @@ impl CasStore {
                         chunks_copied_verbatim += 1;
                     }
 
-                    if w.payload_bytes() >= target_pack_bytes {
+                    if w.payload_bytes() >= target_pack_bytes
+                        || w.entry_count() >= DEFAULT_MAX_WRITE_PACK_ENTRIES
+                    {
                         let sealed = current_writer.take().unwrap();
                         let sealed_pair = seal_compacted_pack(sealed, hook)?;
                         compacted_packs.push(sealed_pair);

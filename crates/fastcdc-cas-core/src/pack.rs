@@ -20,8 +20,9 @@ use crate::{Error, Result, MAX_CHUNK_SIZE};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const PACK_HEADER_MAGIC: [u8; 8] = *b"FCDCPCK1";
@@ -32,6 +33,22 @@ pub const PACK_ENTRY_LEN: usize = 64;
 pub const PACK_FANOUT_LEN: usize = 256 * 4;
 pub const PACK_FOOTER_LEN: usize = 72;
 pub const MIN_PACK_LEN: usize = PACK_HEADER_LEN + PACK_FANOUT_LEN + PACK_FOOTER_LEN;
+
+/// Default maximum number of chunk entries written into a single packfile before
+/// writers (`PackStaging`, GC, repack) symmetrically rotate to a new packfile.
+///
+/// Repository readers (`PackReader::open`) intentionally impose no hard entry cap
+/// so all legal v0.1 packfiles remain readable without migration.
+pub const DEFAULT_MAX_WRITE_PACK_ENTRIES: usize = 1_000_000;
+
+/// Detailed failure category returned when verifying a single packfile chunk entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkVerifyFailure {
+    StoredCrc(String),
+    MissingDictionary(String),
+    Decompress(String),
+    Blake3Mismatch(String),
+}
 
 /// Payload compression codec stored in each packfile index entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -382,7 +399,292 @@ impl Drop for PackWriter {
     }
 }
 
-/// Zero-copy mmap-backed reader for an immutable finalized packfile.
+struct ParsedPack {
+    pack_id: u64,
+    created_seq: u64,
+    index_offset: usize,
+    fanout_offset: usize,
+    entry_count: u32,
+    fanout: [u32; 256],
+    index_blake3: [u8; 32],
+}
+
+/// Shared structural validator over an immutable packfile byte slice (`&[u8]`).
+///
+/// Geometry and BLAKE3 index authentication ALWAYS run before enforcing an optional
+/// caller-supplied `max_entries` budget so a corrupt `entry_count` is reported as
+/// `Error::Corruption` rather than `Error::InvalidConfig`.
+fn parse_and_validate_pack_bytes(
+    path: &Path,
+    bytes: &[u8],
+    max_entries: Option<u32>,
+) -> Result<ParsedPack> {
+    let file_len = bytes.len();
+    if file_len < MIN_PACK_LEN {
+        return Err(Error::Corruption(format!(
+            "packfile {} truncated: {} bytes < minimum {}",
+            path.display(),
+            file_len,
+            MIN_PACK_LEN
+        )));
+    }
+
+    // Parse & validate 32-byte header.
+    let hdr = &bytes[0..PACK_HEADER_LEN];
+    if hdr[0..8] != PACK_HEADER_MAGIC {
+        return Err(Error::Corruption("invalid packfile header magic".into()));
+    }
+    let version = u16::from_le_bytes(hdr[8..10].try_into().unwrap());
+    if version != PACK_FORMAT_VERSION {
+        return Err(Error::Corruption(format!(
+            "unsupported packfile format version {version}"
+        )));
+    }
+    let flags = u16::from_le_bytes(hdr[10..12].try_into().unwrap());
+    let hdr_res = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+    if flags != 0 || hdr_res != 0 {
+        return Err(Error::Corruption(
+            "non-zero header flags or reserved field".into(),
+        ));
+    }
+    let pack_id = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+    let created_seq = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+
+    // Parse & validate 72-byte footer.
+    let footer_start = file_len - PACK_FOOTER_LEN;
+    let ftr = &bytes[footer_start..file_len];
+    if ftr[64..72] != PACK_FOOTER_MAGIC {
+        return Err(Error::Corruption("invalid packfile footer magic".into()));
+    }
+    let index_offset_u64 = u64::from_le_bytes(ftr[0..8].try_into().unwrap());
+    let entry_count = u32::from_le_bytes(ftr[8..12].try_into().unwrap());
+    let ftr_res = u32::from_le_bytes(ftr[12..16].try_into().unwrap());
+    let fanout_offset_u64 = u64::from_le_bytes(ftr[16..24].try_into().unwrap());
+    let ftr_pack_id = u64::from_le_bytes(ftr[24..32].try_into().unwrap());
+    if ftr_res != 0 {
+        return Err(Error::Corruption(
+            "non-zero reserved field in packfile footer".into(),
+        ));
+    }
+    if ftr_pack_id != pack_id {
+        return Err(Error::Corruption(format!(
+            "pack_id mismatch: header={pack_id} footer={ftr_pack_id}"
+        )));
+    }
+
+    // Checked geometry validation (always before caller budget check).
+    if index_offset_u64 < PACK_HEADER_LEN as u64 || (index_offset_u64 % 8) != 0 {
+        return Err(Error::Corruption(format!(
+            "invalid index_offset {index_offset_u64}"
+        )));
+    }
+    let index_bytes_u64 = (entry_count as u64)
+        .checked_mul(PACK_ENTRY_LEN as u64)
+        .ok_or_else(|| Error::Corruption("index byte length overflow".into()))?;
+    let expected_fanout_u64 = index_offset_u64
+        .checked_add(index_bytes_u64)
+        .ok_or_else(|| Error::Corruption("fanout_offset overflow".into()))?;
+    if fanout_offset_u64 != expected_fanout_u64 {
+        return Err(Error::Corruption(format!(
+            "fanout_offset mismatch: got {fanout_offset_u64}, expected {expected_fanout_u64}"
+        )));
+    }
+    let expected_footer_u64 = fanout_offset_u64
+        .checked_add(PACK_FANOUT_LEN as u64)
+        .ok_or_else(|| Error::Corruption("footer_offset overflow".into()))?;
+    if expected_footer_u64 != footer_start as u64 {
+        return Err(Error::Corruption(format!(
+            "packfile length mismatch: fanout ends at {expected_footer_u64}, footer starts at {footer_start}"
+        )));
+    }
+
+    let index_offset = index_offset_u64 as usize;
+    let fanout_offset = fanout_offset_u64 as usize;
+
+    // Verify BLAKE3 over header || index || fanout || footer[0..32].
+    let mut expected_hash = [0u8; 32];
+    expected_hash.copy_from_slice(&ftr[32..64]);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(hdr);
+    hasher.update(&bytes[index_offset..fanout_offset]);
+    hasher.update(&bytes[fanout_offset..footer_start]);
+    hasher.update(&ftr[0..32]);
+    if hasher.finalize().as_bytes() != &expected_hash {
+        return Err(Error::Corruption(format!(
+            "packfile {} index BLAKE3 authentication failed",
+            path.display()
+        )));
+    }
+
+    // Enforce optional standalone entry-count budget only after geometry & index hash pass.
+    if let Some(limit) = max_entries {
+        if entry_count > limit {
+            return Err(Error::InvalidConfig(format!(
+                "packfile {} entry_count {entry_count} exceeds --max-pack-entries budget ({limit})",
+                path.display()
+            )));
+        }
+    }
+
+    // Validate 256-entry fanout monotonicity and total count.
+    let mut fanout = [0u32; 256];
+    let mut prev_count = 0u32;
+    for (i, slot) in fanout.iter_mut().enumerate() {
+        let off = fanout_offset + i * 4;
+        let val = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if val < prev_count {
+            return Err(Error::Corruption(format!(
+                "non-monotonic fanout table at bucket {i}"
+            )));
+        }
+        *slot = val;
+        prev_count = val;
+    }
+    if fanout[255] != entry_count {
+        return Err(Error::Corruption(format!(
+            "fanout[255] ({}) != entry_count ({entry_count})",
+            fanout[255]
+        )));
+    }
+
+    // Single-pass structural validation of all index entries: strict sort order,
+    // fanout bucket membership, checked payload bounds, and codec/dict_id invariants.
+    let mut prev_id: Option<ChunkId> = None;
+    for idx in 0..entry_count {
+        let start = index_offset + (idx as usize) * PACK_ENTRY_LEN;
+        let entry = PackIndexEntry::decode(&bytes[start..start + PACK_ENTRY_LEN])?;
+
+        if let Some(prev) = prev_id {
+            if entry.chunk_id <= prev {
+                return Err(Error::Corruption(format!(
+                    "packfile index not strictly sorted at entry {idx}"
+                )));
+            }
+        }
+        prev_id = Some(entry.chunk_id);
+
+        let bucket = entry.chunk_id.as_bytes()[0] as usize;
+        let lo = if bucket == 0 { 0 } else { fanout[bucket - 1] };
+        let hi = fanout[bucket];
+        if idx < lo || idx >= hi {
+            return Err(Error::Corruption(format!(
+                "entry {idx} chunk_id prefix 0x{bucket:02x} outside fanout bucket [{lo}..{hi})"
+            )));
+        }
+
+        if (entry.raw_len as usize) > MAX_CHUNK_SIZE || entry.stored_len > entry.raw_len {
+            return Err(Error::Corruption(format!(
+                "entry {idx} invalid lengths: stored={} raw={}",
+                entry.stored_len, entry.raw_len
+            )));
+        }
+        if entry.offset < PACK_HEADER_LEN as u64 {
+            return Err(Error::Corruption(format!(
+                "entry {idx} offset {} overlaps header",
+                entry.offset
+            )));
+        }
+        let end_off = entry
+            .offset
+            .checked_add(entry.stored_len as u64)
+            .ok_or_else(|| Error::Corruption("entry payload end overflow".into()))?;
+        if end_off > index_offset_u64 {
+            return Err(Error::Corruption(format!(
+                "entry {idx} payload [{}, {}) exceeds index_offset {index_offset_u64}",
+                entry.offset, end_off
+            )));
+        }
+        match entry.codec {
+            Codec::Raw | Codec::Zstd => {
+                if entry.dict_id != 0 {
+                    return Err(Error::Corruption(format!(
+                        "entry {idx} non-dict codec has dict_id={}",
+                        entry.dict_id
+                    )));
+                }
+            }
+            Codec::ZstdDict => {
+                if entry.dict_id == 0 {
+                    return Err(Error::Corruption(format!(
+                        "entry {idx} ZstdDict codec has dict_id=0"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(ParsedPack {
+        pack_id,
+        created_seq,
+        index_offset,
+        fanout_offset,
+        entry_count,
+        fanout,
+        index_blake3: expected_hash,
+    })
+}
+
+fn stored_slice_from_bytes<'a>(
+    bytes: &'a [u8],
+    pack_id: u64,
+    index_offset: usize,
+    entry: &PackIndexEntry,
+) -> Result<&'a [u8]> {
+    let start = usize::try_from(entry.offset)
+        .map_err(|_| Error::Corruption("entry offset exceeds usize".into()))?;
+    let end = start
+        .checked_add(entry.stored_len as usize)
+        .ok_or_else(|| Error::Corruption("entry end offset overflow".into()))?;
+    if end > index_offset {
+        return Err(Error::Corruption("entry slice out of bounds".into()));
+    }
+    let slice = &bytes[start..end];
+    let actual_crc = crc32c::crc32c(slice);
+    if actual_crc != entry.stored_crc32c {
+        return Err(Error::Corruption(format!(
+            "chunk {} stored CRC32C mismatch in pack {pack_id}: expected 0x{:08x}, got 0x{:08x}",
+            entry.chunk_id, entry.stored_crc32c, actual_crc
+        )));
+    }
+    Ok(slice)
+}
+
+fn verify_entry_detailed_in_bytes(
+    bytes: &[u8],
+    pack_id: u64,
+    index_offset: usize,
+    entry: &PackIndexEntry,
+    dicts: &dyn DictLookup,
+) -> std::result::Result<usize, ChunkVerifyFailure> {
+    let stored = stored_slice_from_bytes(bytes, pack_id, index_offset, entry)
+        .map_err(|e| ChunkVerifyFailure::StoredCrc(e.to_string()))?;
+    let dict = if entry.codec == Codec::ZstdDict {
+        Some(dicts.get_dict(entry.dict_id).ok_or_else(|| {
+            ChunkVerifyFailure::MissingDictionary(format!(
+                "dictionary {} required by chunk {} in pack {pack_id} is not loaded",
+                entry.dict_id, entry.chunk_id
+            ))
+        })?)
+    } else {
+        None
+    };
+    let plain = decompress_chunk(stored, entry.raw_len as usize, entry.codec, dict).map_err(
+        |e| match e {
+            Error::Dictionary(m) => ChunkVerifyFailure::MissingDictionary(m),
+            other => ChunkVerifyFailure::Decompress(other.to_string()),
+        },
+    )?;
+    let actual_id = ChunkId::from_bytes(&plain);
+    if actual_id != entry.chunk_id {
+        return Err(ChunkVerifyFailure::Blake3Mismatch(format!(
+            "chunk BLAKE3 mismatch in pack {pack_id}: expected {}, got {actual_id}",
+            entry.chunk_id
+        )));
+    }
+    Ok(plain.len())
+}
+
+/// Zero-copy mmap-backed reader for an immutable finalized repository packfile.
 pub struct PackReader {
     path: PathBuf,
     mmap: Mmap,
@@ -406,10 +708,22 @@ impl std::fmt::Debug for PackReader {
 }
 
 impl PackReader {
-    /// Open and structurally authenticate an immutable packfile via read-only `mmap`.
+    /// Open and structurally authenticate an immutable repository packfile via read-only `mmap`.
+    ///
+    /// Opens with `O_NONBLOCK | O_CLOEXEC` and verifies `fstat` `is_file()` prior to `mmap`
+    /// so FIFOs, directories, sockets, and devices fail closed without blocking.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
         let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(Error::Corruption(format!(
+                "packfile {} is not a regular file",
+                path.display()
+            )));
+        }
         let file_len_u64 = meta.len();
         if file_len_u64 < MIN_PACK_LEN as u64 {
             return Err(Error::Corruption(format!(
@@ -423,9 +737,9 @@ impl PackReader {
             .map_err(|_| Error::Corruption("packfile exceeds addressable usize".into()))?;
 
         // SAFETY:
-        // 1. Finalized packfiles are strictly write-once immutable after atomic rename.
+        // 1. Finalized repository packfiles are strictly write-once immutable after atomic rename.
         // 2. Callers coordinate concurrent GC unlinking via POSIX `flock(LOCK_SH/LOCK_EX)`.
-        // 3. `file_len >= MIN_PACK_LEN > 0` was verified above, preventing empty-file EINVAL.
+        // 3. `meta.file_type().is_file()` and `file_len >= MIN_PACK_LEN > 0` were verified above.
         // 4. All accesses decode via bounds-checked Rust byte slices (no raw casts).
         let mmap = unsafe { Mmap::map(&file)? };
         if mmap.len() != file_len {
@@ -434,192 +748,18 @@ impl PackReader {
             ));
         }
 
-        // Parse & validate 32-byte header.
-        let hdr = &mmap[0..PACK_HEADER_LEN];
-        if hdr[0..8] != PACK_HEADER_MAGIC {
-            return Err(Error::Corruption("invalid packfile header magic".into()));
-        }
-        let version = u16::from_le_bytes(hdr[8..10].try_into().unwrap());
-        if version != PACK_FORMAT_VERSION {
-            return Err(Error::Corruption(format!(
-                "unsupported packfile format version {version}"
-            )));
-        }
-        let flags = u16::from_le_bytes(hdr[10..12].try_into().unwrap());
-        let hdr_res = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
-        if flags != 0 || hdr_res != 0 {
-            return Err(Error::Corruption(
-                "non-zero header flags or reserved field".into(),
-            ));
-        }
-        let pack_id = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-        let created_seq = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
-
-        // Parse & validate 72-byte footer.
-        let footer_start = file_len - PACK_FOOTER_LEN;
-        let ftr = &mmap[footer_start..file_len];
-        if ftr[64..72] != PACK_FOOTER_MAGIC {
-            return Err(Error::Corruption("invalid packfile footer magic".into()));
-        }
-        let index_offset_u64 = u64::from_le_bytes(ftr[0..8].try_into().unwrap());
-        let entry_count = u32::from_le_bytes(ftr[8..12].try_into().unwrap());
-        let ftr_res = u32::from_le_bytes(ftr[12..16].try_into().unwrap());
-        let fanout_offset_u64 = u64::from_le_bytes(ftr[16..24].try_into().unwrap());
-        let ftr_pack_id = u64::from_le_bytes(ftr[24..32].try_into().unwrap());
-        if ftr_res != 0 {
-            return Err(Error::Corruption(
-                "non-zero reserved field in packfile footer".into(),
-            ));
-        }
-        if ftr_pack_id != pack_id {
-            return Err(Error::Corruption(format!(
-                "pack_id mismatch: header={pack_id} footer={ftr_pack_id}"
-            )));
-        }
-
-        // Checked geometry validation.
-        if index_offset_u64 < PACK_HEADER_LEN as u64 || (index_offset_u64 % 8) != 0 {
-            return Err(Error::Corruption(format!(
-                "invalid index_offset {index_offset_u64}"
-            )));
-        }
-        let index_bytes_u64 = (entry_count as u64)
-            .checked_mul(PACK_ENTRY_LEN as u64)
-            .ok_or_else(|| Error::Corruption("index byte length overflow".into()))?;
-        let expected_fanout_u64 = index_offset_u64
-            .checked_add(index_bytes_u64)
-            .ok_or_else(|| Error::Corruption("fanout_offset overflow".into()))?;
-        if fanout_offset_u64 != expected_fanout_u64 {
-            return Err(Error::Corruption(format!(
-                "fanout_offset mismatch: got {fanout_offset_u64}, expected {expected_fanout_u64}"
-            )));
-        }
-        let expected_footer_u64 = fanout_offset_u64
-            .checked_add(PACK_FANOUT_LEN as u64)
-            .ok_or_else(|| Error::Corruption("footer_offset overflow".into()))?;
-        if expected_footer_u64 != footer_start as u64 {
-            return Err(Error::Corruption(format!(
-                "packfile length mismatch: fanout ends at {expected_footer_u64}, footer starts at {footer_start}"
-            )));
-        }
-
-        let index_offset = index_offset_u64 as usize;
-        let fanout_offset = fanout_offset_u64 as usize;
-
-        // Verify BLAKE3 over header || index || fanout || footer[0..32].
-        let mut expected_hash = [0u8; 32];
-        expected_hash.copy_from_slice(&ftr[32..64]);
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(hdr);
-        hasher.update(&mmap[index_offset..fanout_offset]);
-        hasher.update(&mmap[fanout_offset..footer_start]);
-        hasher.update(&ftr[0..32]);
-        if hasher.finalize().as_bytes() != &expected_hash {
-            return Err(Error::Corruption(format!(
-                "packfile {} index BLAKE3 authentication failed",
-                path.display()
-            )));
-        }
-
-        // Validate 256-entry fanout monotonicity and total count.
-        let mut fanout = [0u32; 256];
-        let mut prev_count = 0u32;
-        for (i, slot) in fanout.iter_mut().enumerate() {
-            let off = fanout_offset + i * 4;
-            let val = u32::from_le_bytes(mmap[off..off + 4].try_into().unwrap());
-            if val < prev_count {
-                return Err(Error::Corruption(format!(
-                    "non-monotonic fanout table at bucket {i}"
-                )));
-            }
-            *slot = val;
-            prev_count = val;
-        }
-        if fanout[255] != entry_count {
-            return Err(Error::Corruption(format!(
-                "fanout[255] ({}) != entry_count ({entry_count})",
-                fanout[255]
-            )));
-        }
-
-        // Single-pass structural validation of all index entries: strict sort order,
-        // fanout bucket membership, checked payload bounds, and codec/dict_id invariants.
-        let mut prev_id: Option<ChunkId> = None;
-        for idx in 0..entry_count {
-            let start = index_offset + (idx as usize) * PACK_ENTRY_LEN;
-            let entry = PackIndexEntry::decode(&mmap[start..start + PACK_ENTRY_LEN])?;
-
-            if let Some(prev) = prev_id {
-                if entry.chunk_id <= prev {
-                    return Err(Error::Corruption(format!(
-                        "packfile index not strictly sorted at entry {idx}"
-                    )));
-                }
-            }
-            prev_id = Some(entry.chunk_id);
-
-            // Verify bucket membership matches fanout table.
-            let bucket = entry.chunk_id.as_bytes()[0] as usize;
-            let lo = if bucket == 0 { 0 } else { fanout[bucket - 1] };
-            let hi = fanout[bucket];
-            if idx < lo || idx >= hi {
-                return Err(Error::Corruption(format!(
-                    "entry {idx} chunk_id prefix 0x{bucket:02x} outside fanout bucket [{lo}..{hi})"
-                )));
-            }
-
-            // Validate payload slice bounds & codec invariants.
-            if (entry.raw_len as usize) > MAX_CHUNK_SIZE || entry.stored_len > entry.raw_len {
-                return Err(Error::Corruption(format!(
-                    "entry {idx} invalid lengths: stored={} raw={}",
-                    entry.stored_len, entry.raw_len
-                )));
-            }
-            if entry.offset < PACK_HEADER_LEN as u64 {
-                return Err(Error::Corruption(format!(
-                    "entry {idx} offset {} overlaps header",
-                    entry.offset
-                )));
-            }
-            let end_off = entry
-                .offset
-                .checked_add(entry.stored_len as u64)
-                .ok_or_else(|| Error::Corruption("entry payload end overflow".into()))?;
-            if end_off > index_offset_u64 {
-                return Err(Error::Corruption(format!(
-                    "entry {idx} payload [{}, {}) exceeds index_offset {index_offset_u64}",
-                    entry.offset, end_off
-                )));
-            }
-            match entry.codec {
-                Codec::Raw | Codec::Zstd => {
-                    if entry.dict_id != 0 {
-                        return Err(Error::Corruption(format!(
-                            "entry {idx} non-dict codec has dict_id={}",
-                            entry.dict_id
-                        )));
-                    }
-                }
-                Codec::ZstdDict => {
-                    if entry.dict_id == 0 {
-                        return Err(Error::Corruption(format!(
-                            "entry {idx} ZstdDict codec has dict_id=0"
-                        )));
-                    }
-                }
-            }
-        }
+        let parsed = parse_and_validate_pack_bytes(path, &mmap, None)?;
 
         Ok(Self {
             path: path.to_path_buf(),
             mmap,
-            pack_id,
-            created_seq,
-            index_offset,
-            fanout_offset,
-            entry_count,
-            fanout,
-            index_blake3: expected_hash,
+            pack_id: parsed.pack_id,
+            created_seq: parsed.created_seq,
+            index_offset: parsed.index_offset,
+            fanout_offset: parsed.fanout_offset,
+            entry_count: parsed.entry_count,
+            fanout: parsed.fanout,
+            index_blake3: parsed.index_blake3,
         })
     }
 
@@ -697,23 +837,7 @@ impl PackReader {
 
     /// Return the stored (raw or compressed) payload bytes for `entry`, verifying `stored_crc32c`.
     pub fn stored_slice(&self, entry: &PackIndexEntry) -> Result<&[u8]> {
-        let start = usize::try_from(entry.offset)
-            .map_err(|_| Error::Corruption("entry offset exceeds usize".into()))?;
-        let end = start
-            .checked_add(entry.stored_len as usize)
-            .ok_or_else(|| Error::Corruption("entry end offset overflow".into()))?;
-        if end > self.index_offset {
-            return Err(Error::Corruption("entry slice out of bounds".into()));
-        }
-        let slice = &self.mmap[start..end];
-        let actual_crc = crc32c::crc32c(slice);
-        if actual_crc != entry.stored_crc32c {
-            return Err(Error::Corruption(format!(
-                "chunk {} stored CRC32C mismatch in pack {}: expected 0x{:08x}, got 0x{:08x}",
-                entry.chunk_id, self.pack_id, entry.stored_crc32c, actual_crc
-            )));
-        }
-        Ok(slice)
+        stored_slice_from_bytes(&self.mmap, self.pack_id, self.index_offset, entry)
     }
 
     /// Read, CRC-verify, bounded-decompress, and BLAKE3-authenticate a chunk by ID.
@@ -749,7 +873,199 @@ impl PackReader {
         Ok(plain)
     }
 
+    /// Verify a single entry's `stored_crc32c`, dictionary availability, bounded decompression,
+    /// and plaintext BLAKE3 digest, returning the raw byte length or structured failure reason.
+    pub fn verify_entry_detailed(
+        &self,
+        entry: &PackIndexEntry,
+        dicts: &dyn DictLookup,
+    ) -> std::result::Result<usize, ChunkVerifyFailure> {
+        verify_entry_detailed_in_bytes(&self.mmap, self.pack_id, self.index_offset, entry, dicts)
+    }
+
     /// Iterate all entries in sorted index order.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (u32, PackIndexEntry)> + '_ {
+        (0..self.entry_count).filter_map(|idx| self.entry_at(idx).map(|e| (idx, e)))
+    }
+}
+
+/// Non-`mmap`, owned-buffer reader for arbitrary untrusted standalone `.pack` files.
+///
+/// Immune to concurrent file truncation (`SIGBUS`), concurrent mutation (aliasing UB /
+/// CRC-decompress TOCTOU), FIFO hangs (`O_NONBLOCK`), and symlink escapes (`O_NOFOLLOW`).
+pub struct PackBytesReader {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    pack_id: u64,
+    created_seq: u64,
+    index_offset: usize,
+    fanout_offset: usize,
+    entry_count: u32,
+    fanout: [u32; 256],
+    index_blake3: [u8; 32],
+}
+
+impl std::fmt::Debug for PackBytesReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackBytesReader")
+            .field("pack_id", &self.pack_id)
+            .field("entry_count", &self.entry_count)
+            .field("file_bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+impl PackBytesReader {
+    /// Parse and structurally validate an in-memory packfile buffer with an optional
+    /// caller-supplied `max_entries` budget.
+    pub fn from_bytes(path: PathBuf, bytes: Vec<u8>, max_entries: Option<u32>) -> Result<Self> {
+        let parsed = parse_and_validate_pack_bytes(&path, &bytes, max_entries)?;
+        Ok(Self {
+            path,
+            bytes,
+            pack_id: parsed.pack_id,
+            created_seq: parsed.created_seq,
+            index_offset: parsed.index_offset,
+            fanout_offset: parsed.fanout_offset,
+            entry_count: parsed.entry_count,
+            fanout: parsed.fanout,
+            index_blake3: parsed.index_blake3,
+        })
+    }
+
+    /// Safely open and read an untrusted standalone `.pack` file without `mmap`.
+    ///
+    /// Uses `O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW`, verifies `fstat` regular-file
+    /// type, enforces `max_bytes` via `File::take(max_bytes + 1)`, and validates structure
+    /// with optional `max_entries` budget.
+    pub fn open_untrusted(path: &Path, max_bytes: u64, max_entries: Option<u32>) -> Result<Self> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(Error::PathTraversal(format!(
+                    "refusing symlink standalone packfile {}",
+                    path.display()
+                )));
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(Error::Corruption(format!(
+                "standalone packfile {} is not a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() > max_bytes {
+            return Err(Error::InvalidConfig(format!(
+                "packfile {} size {} bytes exceeds --max-pack-bytes budget ({max_bytes} bytes)",
+                path.display(),
+                meta.len()
+            )));
+        }
+
+        let prealloc = usize::try_from(meta.len())
+            .unwrap_or(0)
+            .min(64 * 1024 * 1024);
+        let mut bytes = Vec::with_capacity(prealloc);
+        let read_limit = max_bytes.saturating_add(1);
+        file.take(read_limit).read_to_end(&mut bytes)?;
+        if (bytes.len() as u64) > max_bytes {
+            return Err(Error::InvalidConfig(format!(
+                "packfile {} size exceeds --max-pack-bytes budget ({max_bytes} bytes)",
+                path.display()
+            )));
+        }
+
+        Self::from_bytes(path.to_path_buf(), bytes, max_entries)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn pack_id(&self) -> u64 {
+        self.pack_id
+    }
+
+    pub fn created_seq(&self) -> u64 {
+        self.created_seq
+    }
+
+    pub fn entry_count(&self) -> u32 {
+        self.entry_count
+    }
+
+    pub fn file_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn index_offset(&self) -> usize {
+        self.index_offset
+    }
+
+    pub fn fanout_offset(&self) -> usize {
+        self.fanout_offset
+    }
+
+    pub fn index_blake3(&self) -> &[u8; 32] {
+        &self.index_blake3
+    }
+
+    #[inline]
+    pub fn entry_at(&self, idx: u32) -> Option<PackIndexEntry> {
+        if idx >= self.entry_count {
+            return None;
+        }
+        let start = self.index_offset + (idx as usize) * PACK_ENTRY_LEN;
+        PackIndexEntry::decode(&self.bytes[start..start + PACK_ENTRY_LEN]).ok()
+    }
+
+    #[inline]
+    pub fn find_entry(&self, target: &ChunkId) -> Option<(u32, PackIndexEntry)> {
+        let target_bytes = target.as_bytes();
+        let bucket = target_bytes[0] as usize;
+        let mut lo = if bucket == 0 {
+            0
+        } else {
+            self.fanout[bucket - 1]
+        };
+        let mut hi = self.fanout[bucket];
+
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let start = self.index_offset + (mid as usize) * PACK_ENTRY_LEN;
+            let mid_id = &self.bytes[start..start + 32];
+            match mid_id.cmp(target_bytes) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let entry =
+                        PackIndexEntry::decode(&self.bytes[start..start + PACK_ENTRY_LEN]).ok()?;
+                    return Some((mid, entry));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn stored_slice(&self, entry: &PackIndexEntry) -> Result<&[u8]> {
+        stored_slice_from_bytes(&self.bytes, self.pack_id, self.index_offset, entry)
+    }
+
+    pub fn verify_entry_detailed(
+        &self,
+        entry: &PackIndexEntry,
+        dicts: &dyn DictLookup,
+    ) -> std::result::Result<usize, ChunkVerifyFailure> {
+        verify_entry_detailed_in_bytes(&self.bytes, self.pack_id, self.index_offset, entry, dicts)
+    }
+
     pub fn iter_entries(&self) -> impl Iterator<Item = (u32, PackIndexEntry)> + '_ {
         (0..self.entry_count).filter_map(|idx| self.entry_at(idx).map(|e| (idx, e)))
     }
