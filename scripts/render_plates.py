@@ -157,7 +157,7 @@ def render_architecture_svg(
         svg_text(
             44,
             90,
-            "SIMD FastCDC Content-Addressed Packfile Engine & Crash-Safe 2PC GC",
+            "SIMD FastCDC Packfile Engine, Merkle Diff/Bundles, Repack & Parallel Scrub",
             family="Inter Tight",
             size=14,
             fill=t["muted"],
@@ -166,30 +166,30 @@ def render_architecture_svg(
     )
     # Right title metadata block
     els.append(
-        f'<rect x="820" y="34" width="336" height="62" fill="{t["card"]}" '
+        f'<rect x="780" y="34" width="376" height="62" fill="{t["card"]}" '
         f'stroke="{t["rule"]}" stroke-width="1"/>'
     )
     els.append(
         svg_text(
-            836,
+            796,
             57,
-            "FORMAT: FCDCPCK1 / FCDCFTR1 / FCDCMNF1",
+            "WIRE: FCDCPCK1 / FCDCMNF1 / FCDCBND1",
             family=MONO_FAMILY,
             weight=600,
             size=11,
             fill=t["cyan"],
-            max_width=308,
+            max_width=344,
         )
     )
     els.append(
         svg_text(
-            836,
+            796,
             80,
-            "CORE: RUST MSRV 1.85 + PYO3 CP312-ABI3",
+            "RUST MSRV 1.85 + ZERO-UNSAFE PYO3 ABI3",
             family=MONO_FAMILY,
             size=11,
             fill=t["muted"],
-            max_width=308,
+            max_width=344,
         )
     )
     els.append(
@@ -216,24 +216,24 @@ def render_architecture_svg(
             "1. Tiled SIMD FastCDC",
             "AVX-512 vpermt2q / AVX2",
             "2-threshold Gear masks (NC=2)",
-            "Exact 64B Markov horizon",
+            "Exact 64B horizon + StreamChunker",
         ),
         (
             "2. BLAKE3 + Zstd Dict",
-            "32B ChunkId content address",
+            "Merkle roots & diff proofs",
             "Reservoir Zstd dict trainer",
-            "Bounded DCtx + Raw fallback",
+            "Portable FCDCBND1 delta bundles",
         ),
         (
             "3. Mmap Tail Packfile",
-            "Zero-copy mmap PackReader",
+            "Mmap reader + non-mmap scrub",
             "256-entry fanout + binary search",
-            "CRC32C + BLAKE3 verify",
+            "Parallel CRC32C + BLAKE3 scrub",
         ),
         (
-            "4. Roaring 2PC GC",
-            "Per-pack RoaringBitmap mark",
-            "Verbatim payload compaction",
+            "4. Roaring 2PC GC & Repack",
+            "Dry-run plan & budgeted repack",
+            "Small-pack coalesce + dict re-enc",
             "Unlink only post-CURRENT swap",
         ),
     ]
@@ -400,7 +400,13 @@ def render_architecture_svg(
     proto_h = 84.0
     steps = [
         ("Step A: Pack & Dict", ".tmp -> fsync -> rename", "fsync(packs/, dicts/)", 214.0, False),
-        ("Step B: Recipe", ".tmp -> fsync -> rename", "FCDCSNP1 BLAKE3", 204.0, False),
+        (
+            "Step B: Merkle Recipe",
+            ".tmp -> fsync -> rename",
+            "FCDCSNP1 + BLAKE3 Merkle",
+            204.0,
+            False,
+        ),
         ("Step C: Manifest", "manifest-<gen>-<nonce>", "FCDCMNF1 + fsync", 214.0, False),
         ("Step D: CURRENT Swap", "atomic rename CURRENT", "COMMIT POINT + dir fsync", 222.0, True),
         (
@@ -469,10 +475,10 @@ def render_architecture_svg(
         svg_text(
             44,
             588,
-            "Concurrency: POSIX flock(2) LOCK_EX mutators / LOCK_SH readers with "
-            "mandatory CURRENT generation reload; O_NOFOLLOW directory restore.",
+            "v0.2: flock(2) LOCK_EX/SH, pin-and-release parallel scrub, O_NONBLOCK/O_NOFOLLOW, "
+            "and zero-unsafe PEP-3118 Python zero-copy/batch/stream.",
             family=MONO_FAMILY,
-            size=10.5,
+            size=10.0,
             fill=t["muted"],
             max_width=1112,
         )
@@ -721,12 +727,24 @@ def render_benchmark_svg(
             max_width=lp_w - 64,
         )
     )
+    scrub_b = data.get("scrub_bench")
+    diff_b = data.get("diff_bundle_bench")
+    if scrub_b is not None and diff_b is not None:
+        line3 = (
+            f"Scrub ({scrub_b['parallel_threads']}T): "
+            f"{float(scrub_b['parallel_mb_per_sec']):.0f} MB/s | "
+            f"Delta bundle: -{float(diff_b['delta_savings_pct']):.1f}%"
+        )
+    else:
+        line3 = (
+            f"GC RoaringBitmap: {gc_b['roaring_bitmap_bytes']} B | "
+            "Deep BLAKE3 verify: PASS"
+        )
     els.append(
         svg_text(
             lp_x + 32,
             info_y + 80,
-            f"GC RoaringBitmap: {gc_b['roaring_bitmap_bytes']} B | "
-            "Deep BLAKE3 verify: PASS",
+            line3,
             family=MONO_FAMILY,
             size=10.0,
             fill=t["muted"],

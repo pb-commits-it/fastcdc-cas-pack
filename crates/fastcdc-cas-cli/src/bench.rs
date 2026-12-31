@@ -9,7 +9,7 @@ use fastcdc_cas_core::hash::ChunkId;
 use fastcdc_cas_core::pack::{PackReader, PackWriter};
 use fastcdc_cas_core::{
     active_backend, is_backend_supported, CasStore, ChunkerConfig, FastCdcChunker, GcPolicy,
-    SimdBackend, StoreConfig,
+    ImportOptions, RepackPolicy, ScrubConfig, SimdBackend, SnapshotId, StoreConfig,
 };
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -94,6 +94,36 @@ pub struct GcBenchResult {
 }
 
 #[derive(Debug, Serialize)]
+pub struct RepackBenchResult {
+    pub packs_before: usize,
+    pub packs_after: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub elapsed_ms: f64,
+    pub throughput_mb_per_sec: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScrubBenchResult {
+    pub chunks_scrubbed: usize,
+    pub bytes_scrubbed: u64,
+    pub single_thread_ms: f64,
+    pub parallel_ms: f64,
+    pub parallel_threads: usize,
+    pub speedup_factor: f64,
+    pub parallel_mb_per_sec: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiffBundleBenchResult {
+    pub diff_ms: f64,
+    pub full_bundle_bytes: u64,
+    pub delta_bundle_bytes: u64,
+    pub delta_savings_pct: f64,
+    pub import_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct FullBenchReport {
     pub cpu_model: String,
     pub host_load_avg: String,
@@ -102,6 +132,9 @@ pub struct FullBenchReport {
     pub mmap_lookup: MmapLookupReport,
     pub corpora: Vec<CorpusBenchResult>,
     pub gc_bench: GcBenchResult,
+    pub repack_bench: RepackBenchResult,
+    pub scrub_bench: ScrubBenchResult,
+    pub diff_bundle_bench: DiffBundleBenchResult,
 }
 
 fn read_cpu_model() -> String {
@@ -885,6 +918,183 @@ fn benchmark_corpus(
     )
 }
 
+fn run_repack_bench(num_snapshots: usize) -> Result<RepackBenchResult, String> {
+    let dir = TempDir::new().map_err(|e| e.to_string())?;
+    let cfg = StoreConfig {
+        chunker: ChunkerConfig::new(512, 2048, 8192, 2).map_err(|e| e.to_string())?,
+        compression_level: 3,
+        pack_target_bytes: 256 * 1024,
+    };
+    let mut store = CasStore::create(dir.path(), cfg).map_err(|e| e.to_string())?;
+
+    // Fragment `num_snapshots` small structured JSON snapshots into individual packs without a dict.
+    for s in 0..num_snapshots {
+        let mut doc = Vec::with_capacity(48 * 1024);
+        for seq in 0..45usize {
+            doc.extend_from_slice(make_json_event(s, seq, s).as_bytes());
+            doc.push(b'\n');
+        }
+        let mut tags = BTreeMap::new();
+        tags.insert("shard".into(), format!("s{s:02}"));
+        store.put_bytes(&doc, tags).map_err(|e| e.to_string())?;
+    }
+
+    let _ = store
+        .train_dictionary(512, 32 * 1024)
+        .map_err(|e| e.to_string())?;
+    let packs_before = store.list_packs().map_err(|e| e.to_string())?.len();
+    let policy = RepackPolicy {
+        min_pack_fill_ratio: 1.0,
+        recompress_with_active_dict: true,
+        ..RepackPolicy::default()
+    };
+
+    let t0 = Instant::now();
+    let stats = store.repack(policy).map_err(|e| e.to_string())?;
+    let secs = t0.elapsed().as_secs_f64();
+    let vr = store.verify(true).map_err(|e| e.to_string())?;
+    if !vr.ok {
+        return Err("repack_bench deep verify failed".into());
+    }
+    let packs_after = store.list_packs().map_err(|e| e.to_string())?.len();
+    let throughput_mb_per_sec = (stats.bytes_before as f64 / 1e6) / secs.max(1e-9);
+
+    Ok(RepackBenchResult {
+        packs_before,
+        packs_after,
+        bytes_before: stats.bytes_before,
+        bytes_after: stats.bytes_after,
+        elapsed_ms: secs * 1e3,
+        throughput_mb_per_sec,
+    })
+}
+
+fn run_scrub_bench(repo_path: &Path) -> Result<ScrubBenchResult, String> {
+    let mut store = CasStore::open(repo_path).map_err(|e| e.to_string())?;
+    let parallel_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 8);
+
+    // Warm page cache once, then time 1-thread vs parallel deep scrub.
+    let _ = store
+        .scrub(ScrubConfig {
+            deep: true,
+            threads: 1,
+            check_orphans: false,
+            max_findings: 64,
+        })
+        .map_err(|e| e.to_string())?;
+
+    let t1 = Instant::now();
+    let r1 = store
+        .scrub(ScrubConfig {
+            deep: true,
+            threads: 1,
+            check_orphans: false,
+            max_findings: 64,
+        })
+        .map_err(|e| e.to_string())?;
+    let single_secs = t1.elapsed().as_secs_f64();
+    if !r1.ok {
+        return Err("scrub_bench single-thread scrub failed".into());
+    }
+
+    let tp = Instant::now();
+    let rp = store
+        .scrub(ScrubConfig {
+            deep: true,
+            threads: parallel_threads,
+            check_orphans: false,
+            max_findings: 64,
+        })
+        .map_err(|e| e.to_string())?;
+    let par_secs = tp.elapsed().as_secs_f64();
+    if !rp.ok {
+        return Err("scrub_bench parallel scrub failed".into());
+    }
+
+    let speedup_factor = single_secs / par_secs.max(1e-9);
+    let parallel_mb_per_sec = (rp.bytes_scrubbed as f64 / 1e6) / par_secs.max(1e-9);
+
+    Ok(ScrubBenchResult {
+        chunks_scrubbed: rp.chunks_scrubbed,
+        bytes_scrubbed: rp.bytes_scrubbed,
+        single_thread_ms: single_secs * 1e3,
+        parallel_ms: par_secs * 1e3,
+        parallel_threads: rp.threads_used,
+        speedup_factor,
+        parallel_mb_per_sec,
+    })
+}
+
+fn run_diff_bundle_bench(
+    repo_path: &Path,
+    base_id: &SnapshotId,
+    target_id: &SnapshotId,
+) -> Result<DiffBundleBenchResult, String> {
+    let mut src = CasStore::open(repo_path).map_err(|e| e.to_string())?;
+
+    let td = Instant::now();
+    let _diff = src
+        .diff_snapshots(base_id, target_id)
+        .map_err(|e| e.to_string())?;
+    let diff_ms = td.elapsed().as_secs_f64() * 1e3;
+
+    let mut base_full = Vec::new();
+    let _ = src
+        .export_snapshot_stream(base_id, None, &mut base_full)
+        .map_err(|e| e.to_string())?;
+
+    let mut target_full = Vec::new();
+    let exp_full = src
+        .export_snapshot_stream(target_id, None, &mut target_full)
+        .map_err(|e| e.to_string())?;
+
+    let mut target_delta = Vec::new();
+    let exp_delta = src
+        .export_snapshot_stream(target_id, Some(base_id), &mut target_delta)
+        .map_err(|e| e.to_string())?;
+
+    // Seed a fresh destination store with `base_id`, then time incremental delta import.
+    let dst_dir = TempDir::new().map_err(|e| e.to_string())?;
+    let mut dst = CasStore::create(dst_dir.path(), src.config()).map_err(|e| e.to_string())?;
+    dst.import_snapshot_stream(
+        std::io::Cursor::new(&base_full),
+        ImportOptions {
+            expected_snapshot_id: Some(*base_id),
+            ..ImportOptions::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let ti = Instant::now();
+    dst.import_snapshot_stream(
+        std::io::Cursor::new(&target_delta),
+        ImportOptions {
+            expected_snapshot_id: Some(*target_id),
+            ..ImportOptions::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let import_ms = ti.elapsed().as_secs_f64() * 1e3;
+    let vr = dst.verify(true).map_err(|e| e.to_string())?;
+    if !vr.ok {
+        return Err("diff_bundle_bench destination deep verify failed".into());
+    }
+
+    let delta_savings_pct =
+        (1.0 - (exp_delta.stream_bytes as f64 / exp_full.stream_bytes.max(1) as f64)) * 100.0;
+
+    Ok(DiffBundleBenchResult {
+        diff_ms,
+        full_bundle_bytes: exp_full.stream_bytes,
+        delta_bundle_bytes: exp_delta.stream_bytes,
+        delta_savings_pct,
+        import_ms,
+    })
+}
+
 pub fn run_full_bench(
     versions: usize,
     chunk_bench_mb: usize,
@@ -913,11 +1123,12 @@ pub fn run_full_bench(
     let sq_dir = scratch.path().join("sqlite3");
     fs::create_dir_all(&sq_dir).map_err(|e| e.to_string())?;
     let sq_versions = generate_real_sqlite3_versions(&sq_dir, versions)?;
+    let sq_repo = scratch.path().join("sq-dict-repo");
     let (sq_res, _) = benchmark_corpus(
         "real-sqlite3-db",
         "50-version real SQLite 3 database (4 KiB pages, incremental INSERT/UPDATE/DELETE + VACUUM every 10th rev)",
         &sq_versions,
-        None,
+        Some(&sq_repo),
     );
     corpora.push(sq_res);
 
@@ -950,6 +1161,15 @@ pub fn run_full_bench(
             corpora.push(ext_res);
         }
     }
+
+    // Part E/F/G (v0.2 operational benchmarks): run diff/bundle on c_repo before GC deletion,
+    // parallel deep scrub on multi-pack sq_repo, and multi-pack active-dict repack!
+    let base_idx = c_snaps.len().saturating_sub(2);
+    let target_idx = c_snaps.len().saturating_sub(1);
+    let diff_bundle_bench =
+        run_diff_bundle_bench(&c_repo, &c_snaps[base_idx], &c_snaps[target_idx])?;
+    let scrub_bench = run_scrub_bench(&sq_repo)?;
+    let repack_bench = run_repack_bench(24)?;
 
     // Part D: GC reclamation benchmark on the 50-version C-tree dict repo (delete half = first 25 versions)
     let delete_count = c_snaps.len() / 2;
@@ -1006,6 +1226,9 @@ pub fn run_full_bench(
         mmap_lookup,
         corpora,
         gc_bench,
+        repack_bench,
+        scrub_bench,
+        diff_bundle_bench,
     })
 }
 
@@ -1081,6 +1304,36 @@ pub fn print_human_report(r: &FullBenchReport) {
         r.gc_bench.roaring_bitmap_bytes,
         r.gc_bench.verify_deep_ok
     );
+    println!("\n[5] Multi-Pack Coalescing & Active-Dict Repack");
+    println!(
+        "  packs: {} -> {} | bytes: {} B -> {} B | elapsed={:.2} ms ({:.1} MB/s)",
+        r.repack_bench.packs_before,
+        r.repack_bench.packs_after,
+        r.repack_bench.bytes_before,
+        r.repack_bench.bytes_after,
+        r.repack_bench.elapsed_ms,
+        r.repack_bench.throughput_mb_per_sec
+    );
+    println!("\n[6] Parallel Deep Pack Integrity Scrub");
+    println!(
+        "  chunks={} ({:.2} MiB raw) | 1T={:.2} ms vs {}T={:.2} ms ({:.2}x speedup, {:.1} MB/s)",
+        r.scrub_bench.chunks_scrubbed,
+        r.scrub_bench.bytes_scrubbed as f64 / (1024.0 * 1024.0),
+        r.scrub_bench.single_thread_ms,
+        r.scrub_bench.parallel_threads,
+        r.scrub_bench.parallel_ms,
+        r.scrub_bench.speedup_factor,
+        r.scrub_bench.parallel_mb_per_sec
+    );
+    println!("\n[7] Semantic Snapshot Diff & Incremental Delta Bundle (v48 -> v49)");
+    println!(
+        "  diff={:.2} ms | full={} B -> delta={} B ({:.1}% smaller) | delta_import={:.2} ms",
+        r.diff_bundle_bench.diff_ms,
+        r.diff_bundle_bench.full_bundle_bytes,
+        r.diff_bundle_bench.delta_bundle_bytes,
+        r.diff_bundle_bench.delta_savings_pct,
+        r.diff_bundle_bench.import_ms
+    );
 }
 
 #[cfg(test)]
@@ -1139,5 +1392,31 @@ mod tests {
                 && !C_TREE_DESCRIPTION.contains("top/middle"),
             "C_TREE_DESCRIPTION must not contain inaccurate file count or edit location: {C_TREE_DESCRIPTION}"
         );
+    }
+
+    #[test]
+    fn v02_bench_subroutines_execute_and_verify_invariants() {
+        let rep = run_repack_bench(6).unwrap();
+        assert_eq!(rep.packs_before, 6);
+        assert!(rep.packs_after < rep.packs_before);
+        assert!(rep.bytes_after < rep.bytes_before);
+        assert!(rep.elapsed_ms >= 0.0);
+
+        let tmp = TempDir::new().unwrap();
+        let c_dir = tmp.path().join("c");
+        let versions = generate_c_tree_versions(&c_dir, 3);
+        let repo_dir = tmp.path().join("repo");
+        let logical: u64 = versions.iter().map(|d| dir_logical_bytes(d)).sum();
+        let (_, snaps) = bench_fastcdc_store(&versions, logical, false, Some(&repo_dir));
+
+        let scrub = run_scrub_bench(&repo_dir).unwrap();
+        assert!(scrub.chunks_scrubbed > 0);
+        assert!(scrub.bytes_scrubbed > 0);
+        assert!(scrub.parallel_threads >= 1);
+
+        let db = run_diff_bundle_bench(&repo_dir, &snaps[1], &snaps[2]).unwrap();
+        assert!(db.full_bundle_bytes > 0);
+        assert!(db.delta_bundle_bytes < db.full_bundle_bytes);
+        assert!(db.delta_savings_pct > 50.0);
     }
 }

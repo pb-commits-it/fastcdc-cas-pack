@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "fastcdc-cas-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "fastcdc-cas-core",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "fastcdc-cas-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "crc32c",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "fastcdc-cas-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fastcdc-cas-core",
  "pyo3",
