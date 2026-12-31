@@ -137,8 +137,12 @@ enum Commands {
         /// Standalone untrusted `.pack` file path (never uses `mmap`).
         #[arg(long)]
         pack_file: Option<PathBuf>,
-        #[arg(long)]
+        /// Verify every chunk payload (CRC32C, decompression, BLAKE3); enabled by default.
+        #[arg(long, conflicts_with = "shallow")]
         deep: bool,
+        /// Verify manifest, pack indexes/footers, and recipes only (skip payload verification).
+        #[arg(long, conflicts_with = "deep")]
+        shallow: bool,
         #[arg(long, default_value_t = 0)]
         threads: usize,
         #[arg(long)]
@@ -539,7 +543,8 @@ fn run(cli: Cli) -> Result<CommandOutcome, String> {
         Commands::Scrub {
             repo,
             pack_file,
-            deep,
+            deep: _,
+            shallow,
             threads,
             no_orphans,
             max_findings,
@@ -549,6 +554,7 @@ fn run(cli: Cli) -> Result<CommandOutcome, String> {
             dicts,
             json,
         } => {
+            let deep_mode = !shallow;
             if let Some(pack_path) = pack_file {
                 if repo.is_some() {
                     return Err(
@@ -558,7 +564,7 @@ fn run(cli: Cli) -> Result<CommandOutcome, String> {
                 }
                 let dict_map = diagnostics::load_standalone_dicts(dict_repo.as_deref(), &dicts)?;
                 let opts = StandaloneScrubOptions {
-                    deep,
+                    deep: deep_mode,
                     max_findings,
                     max_pack_bytes,
                     max_pack_entries: if max_pack_entries == 0 {
@@ -573,7 +579,7 @@ fn run(cli: Cli) -> Result<CommandOutcome, String> {
                 let write_res = if json {
                     diagnostics::write_json_stdout(&result)
                 } else {
-                    diagnostics::print_pack_scrub_result(&result)
+                    diagnostics::print_pack_scrub_result(&result, deep_mode)
                 };
                 diagnostics::ignore_broken_pipe(write_res)?;
                 // Derive exit code strictly from `result.ok`, independent of BrokenPipe!
@@ -589,7 +595,7 @@ fn run(cli: Cli) -> Result<CommandOutcome, String> {
             };
             let mut store = CasStore::open(&repo_path).map_err(|e| e.to_string())?;
             let cfg = ScrubConfig {
-                deep,
+                deep: deep_mode,
                 threads,
                 check_orphans: !no_orphans,
                 max_findings,
@@ -599,7 +605,7 @@ fn run(cli: Cli) -> Result<CommandOutcome, String> {
             let write_res = if json {
                 diagnostics::write_json_stdout(&report)
             } else {
-                diagnostics::print_scrub_report(&report)
+                diagnostics::print_scrub_report(&report, deep_mode)
             };
             diagnostics::ignore_broken_pipe(write_res)?;
             // Derive exit code strictly from `report.ok`, independent of BrokenPipe!
@@ -809,7 +815,7 @@ fn run(cli: Cli) -> Result<CommandOutcome, String> {
                 if json {
                     emit_json(&report)?;
                 } else {
-                    bench::print_human_report(&report);
+                    diagnostics::ignore_broken_pipe(bench::print_human_report(&report))?;
                 }
             }
         }

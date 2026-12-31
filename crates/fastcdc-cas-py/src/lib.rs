@@ -365,17 +365,24 @@ impl PyWriteAdapter {
     }
 }
 
+const PY_WRITE_MAX_WINDOW: usize = 256 * 1024;
+
 impl Write for PyWriteAdapter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
+        // Adaptive bounded window keeps total copies O(n) even against writers
+        // returning tiny short writes (e.g., 1 byte per call).
+        let mut window_cap = buf.len().min(PY_WRITE_MAX_WINDOW);
         let mut offset = 0usize;
         while offset < buf.len() {
+            let end = (offset + window_cap).min(buf.len());
+            let window = &buf[offset..end];
             let step = Python::attach(|py| {
                 let _cb = StreamCallbackGuard::enter();
                 // Always hand Python a fresh `bytes` copy (never a view over Rust memory).
-                let py_bytes = PyBytes::new(py, &buf[offset..]);
+                let py_bytes = PyBytes::new(py, window);
                 let res = match self.writer.bind(py).call_method1("write", (py_bytes,)) {
                     Ok(v) => v,
                     Err(err) => {
@@ -394,16 +401,21 @@ impl Write for PyWriteAdapter {
                         return Err(io::Error::other("writer.write() returned non-int"));
                     }
                 };
-                let remaining = buf.len() - offset;
-                if written_isize <= 0 || (written_isize as usize) > remaining {
+                let window_len = window.len();
+                if written_isize <= 0 || (written_isize as usize) > window_len {
                     self.py_err = Some(FastCdcError::new_err(format!(
-                        "writer.write() returned invalid byte count {written_isize} (expected 1..={remaining})"
+                        "writer.write() returned invalid byte count {written_isize} (expected 1..={window_len})"
                     )));
                     return Err(io::Error::other("writer.write() returned invalid count"));
                 }
                 Ok(written_isize as usize)
             })?;
             offset += step;
+            if step < window.len() {
+                window_cap = step.max(1);
+            } else if window_cap < PY_WRITE_MAX_WINDOW {
+                window_cap = window_cap.saturating_mul(2).min(PY_WRITE_MAX_WINDOW);
+            }
         }
         Ok(buf.len())
     }
@@ -999,7 +1011,10 @@ impl PyCasStore {
                 })();
                 match res {
                     Ok(st) => {
-                        fs::rename(&tmp_path, &out_path)?;
+                        if let Err(err) = fs::rename(&tmp_path, &out_path) {
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(CoreError::Io(err));
+                        }
                         sync_dir(parent)?;
                         Ok(st)
                     }

@@ -4,7 +4,8 @@
 //! 1. Acquire exclusive POSIX `flock(LOCK_EX)` and reload latest `CURRENT`.
 //! 2. Mark reachable chunk ordinals in one `roaring::RoaringBitmap` per active pack
 //!    using the exact same canonical chunk-owner precedence as `CasStore::get_chunk`.
-//! 3. Retain `live_dicts = { dict_id of live ZstdDict chunks } ∪ manifest.active_dict_id`.
+//! 3. Retain every dictionary referenced by any entry (live or dead) in kept packs,
+//!    any live entry copied into replacement packs, and `manifest.active_dict_id`.
 //! 4. Compact partially-dead packs meeting `repack_threshold` into newly fsynced
 //!    replacement packfile(s) by copying stored payloads verbatim (verifying CRC32C).
 //! 5. Write + fsync new immutable manifest and atomically swap + fsync `CURRENT`.
@@ -77,10 +78,18 @@ pub struct GcStats {
 /// Reachability result produced by marking live chunks across all active packs.
 pub(crate) struct ReachabilityMark {
     pub live_bitmaps: HashMap<u64, RoaringBitmap>,
-    pub live_dicts: HashSet<u32>,
     pub live_chunks: u64,
     pub dead_chunks: u64,
     pub roaring_bitmap_bytes: usize,
+}
+
+/// Insert every dictionary id referenced by any entry (live or dead) in `reader`.
+pub(crate) fn collect_all_pack_dict_ids(reader: &PackReader, out: &mut HashSet<u32>) {
+    for (_, entry) in reader.iter_entries() {
+        if entry.codec == Codec::ZstdDict {
+            out.insert(entry.dict_id);
+        }
+    }
 }
 
 impl CasStore {
@@ -115,11 +124,6 @@ impl CasStore {
             }
         }
 
-        let mut live_dicts: HashSet<u32> = HashSet::new();
-        if let Some(active_id) = self.manifest.active_dict_id {
-            live_dicts.insert(active_id);
-        }
-
         let mut roaring_bitmap_bytes = 0usize;
         let mut live_chunks = 0u64;
         let mut dead_chunks = 0u64;
@@ -136,22 +140,10 @@ impl CasStore {
             let dead = total.saturating_sub(live);
             live_chunks += live;
             dead_chunks += dead;
-
-            if live > 0 {
-                let reader = &self.packs[&pid];
-                for entry_idx in bm.iter() {
-                    if let Some(e) = reader.entry_at(entry_idx) {
-                        if e.codec == Codec::ZstdDict {
-                            live_dicts.insert(e.dict_id);
-                        }
-                    }
-                }
-            }
         }
 
         Ok(ReachabilityMark {
             live_bitmaps,
-            live_dicts,
             live_chunks,
             dead_chunks,
             roaring_bitmap_bytes,
@@ -243,7 +235,6 @@ impl CasStore {
         // exact same canonical owner mapping (`self.chunk_index`) as reads.
         let mark = self.mark_live_chunks()?;
         let live_bitmaps = mark.live_bitmaps;
-        let live_dicts = mark.live_dicts;
         let live_chunks = mark.live_chunks;
         let dead_chunks = mark.dead_chunks;
         let roaring_bitmap_bytes = mark.roaring_bitmap_bytes;
@@ -271,11 +262,35 @@ impl CasStore {
             }
         }
 
+        // Retain every dictionary referenced by any entry (live or dead) in a
+        // kept pack, any live entry copied into replacement packs, and the active
+        // dictionary. Kept packs remain fully indexed, so dropping a dictionary
+        // still referenced by a dead entry would break future deduplication and
+        // deep integrity verification.
+        let mut retained_dicts: HashSet<u32> = HashSet::new();
+        if let Some(active_id) = self.manifest.active_dict_id {
+            retained_dicts.insert(active_id);
+        }
+        for pmeta in &kept_packs {
+            collect_all_pack_dict_ids(&self.packs[&pmeta.pack_id], &mut retained_dicts);
+        }
+        for pid in &compact_pack_ids {
+            let reader = &self.packs[pid];
+            let bm = &live_bitmaps[pid];
+            for entry_idx in bm.iter() {
+                if let Some(e) = reader.entry_at(entry_idx) {
+                    if e.codec == Codec::ZstdDict {
+                        retained_dicts.insert(e.dict_id);
+                    }
+                }
+            }
+        }
+
         let live_dict_metas: Vec<_> = self
             .manifest
             .dictionaries
             .iter()
-            .filter(|d| live_dicts.contains(&d.id))
+            .filter(|d| retained_dicts.contains(&d.id))
             .cloned()
             .collect();
         let dicts_removed_from_manifest = self

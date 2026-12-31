@@ -424,6 +424,26 @@ impl CasStore {
                 recipe_unique_chunks.insert(cid);
             }
         }
+        for &cid in &recipe_unique_chunks {
+            if let Some(&(pack_id, entry_idx)) = self.chunk_index.get(&cid) {
+                let reader = self.packs.get(&pack_id).ok_or_else(|| {
+                    Error::Corruption(format!(
+                        "import aborted: indexed chunk {cid} references non-active pack {pack_id}"
+                    ))
+                })?;
+                let entry = reader.entry_at(entry_idx).ok_or_else(|| {
+                    Error::Corruption(format!(
+                        "import aborted: indexed chunk {cid} missing entry {entry_idx} in pack {pack_id}"
+                    ))
+                })?;
+                if entry.codec == Codec::ZstdDict && !self.dicts.contains_key(&entry.dict_id) {
+                    return Err(Error::Corruption(format!(
+                        "import aborted: existing chunk {cid} in pack {pack_id} requires missing dictionary {}",
+                        entry.dict_id
+                    )));
+                }
+            }
+        }
         let mut remaining: HashSet<ChunkId> = recipe_unique_chunks
             .iter()
             .copied()

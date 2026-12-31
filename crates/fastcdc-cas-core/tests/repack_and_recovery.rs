@@ -1,7 +1,8 @@
 use fastcdc_cas_core::fsync::{CrashHook, CrashPoint};
 use fastcdc_cas_core::gc::GcPolicy;
 use fastcdc_cas_core::{
-    CasStore, ChunkerConfig, Error, PackPlanAction, RepackPolicy, SnapshotId, StoreConfig,
+    CasStore, ChunkerConfig, Error, PackPlanAction, RepackPolicy, ScrubConfig, SnapshotId,
+    StoreConfig,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -733,4 +734,299 @@ fn real_os_sigkill_repack_synchronized_every_boundary() {
         assert_eq!(count_tmp_files(dir.path()), 0);
         assert_all_live_intact(dir.path(), &live);
     }
+}
+
+fn json_telemetry_doc(seed_base: u64, records: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..records {
+        let salt = (seed_base * 10_000 + i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        out.extend_from_slice(
+            format!(
+                "{{\"service\":\"storage-node\",\"env\":\"prod\",\"region\":\"us-east-1\",\"seq\":{i},\"status\":\"ok\",\"digest\":\"{salt:016x}\"}}\n"
+            )
+            .as_bytes(),
+        );
+    }
+    out
+}
+
+/// Build a repository with a mixed kept pack containing mostly live `Raw` chunks
+/// plus a minority of dead `ZstdDict(1)` chunks after rotating to dictionary 2,
+/// and optionally an additional fully-dead pack.
+fn setup_mixed_pack_after_dict_rotation(
+    repo_dir: &Path,
+    add_fully_dead_pack: bool,
+) -> (CasStore, Vec<u8>, Vec<u8>, String, SnapshotId) {
+    let cfg = StoreConfig {
+        chunker: ChunkerConfig::new(1024, 2048, 8192, 2).unwrap(),
+        compression_level: 3,
+        pack_target_bytes: 512 * 1024,
+    };
+    let mut store = CasStore::create(repo_dir, cfg).unwrap();
+
+    // Seed training corpus so dictionary 1 achieves strong compression on JSON chunks.
+    let seed_json = json_telemetry_doc(1, 500);
+    let s_seed = store.put_bytes(&seed_json, BTreeMap::new()).unwrap();
+    let d1 = store.train_dictionary(256, 16 * 1024).unwrap();
+    assert_eq!(d1.id, 1);
+
+    // One directory put creates a single mixed pack: mostly Raw chunks (incompressible)
+    // plus ZstdDict(1) chunks (JSON), so dead fraction after dropping JSON is < 0.25.
+    let a_json = json_telemetry_doc(2, 160);
+    let b_bin = prng_bytes(0x5eed_b10b, 140 * 1024);
+    let src_dir = TempDir::new().unwrap();
+    fs::write(src_dir.path().join("a.json"), &a_json).unwrap();
+    fs::write(src_dir.path().join("b.bin"), &b_bin).unwrap();
+    let s_mixed = store
+        .put_directory(src_dir.path(), BTreeMap::new())
+        .unwrap();
+
+    // Confirm the newly created mixed pack contains BOTH Raw and ZstdDict(1) entries!
+    let packs_after_mixed = store.list_packs().unwrap();
+    let mixed_pack = packs_after_mixed.last().unwrap();
+    let mixed_ins = store.inspect_pack(mixed_pack.pack_id, None).unwrap();
+    assert!(
+        mixed_ins.codec_counts.raw > mixed_ins.codec_counts.zstd_dict * 3,
+        "expected mixed pack dominated by Raw entries (<25% dead when JSON deleted): {:?}",
+        mixed_ins.codec_counts
+    );
+    assert!(
+        mixed_ins.codec_counts.zstd_dict > 0,
+        "expected mixed pack to contain ZstdDict(1) entries: {:?}",
+        mixed_ins.codec_counts
+    );
+
+    // Keep b.bin alive via a second snapshot.
+    let s_keep_b = store.put_bytes(&b_bin, BTreeMap::new()).unwrap();
+
+    // Rotate to dictionary 2 (active).
+    let d2 = store.train_dictionary(256, 16 * 1024).unwrap();
+    assert_eq!(d2.id, 2);
+
+    // Optional fully-dead pack that sorts ahead of the mixed pack under budget limits.
+    if add_fully_dead_pack {
+        let dead_snap = store
+            .put_bytes(&prng_bytes(0xdead_beef, 32 * 1024), BTreeMap::new())
+            .unwrap();
+        store.delete_snapshot(&dead_snap).unwrap();
+    }
+
+    // Delete the mixed snapshot and seed snapshot so only `s_keep_b` remains live:
+    // the mixed pack now holds live Raw chunks + dead ZstdDict(1) chunks (< 25% dead).
+    store.delete_snapshot(&s_mixed).unwrap();
+    store.delete_snapshot(&s_seed).unwrap();
+
+    (store, a_json, b_bin, d1.filename, s_keep_b)
+}
+
+#[test]
+fn kept_pack_dead_dict_entries_retain_dictionary_across_gc_and_repack_modes() {
+    // Scenario 1: Default GC (`repack_threshold = 0.25`) keeps the mixed pack.
+    {
+        let dir = TempDir::new().unwrap();
+        let (mut store, a_json, b_bin, d1_file, s_keep_b) =
+            setup_mixed_pack_after_dict_rotation(dir.path(), false);
+
+        let plan = store.plan_gc(GcPolicy::default()).unwrap();
+        assert_eq!(
+            plan.dicts_to_delete, 0,
+            "plan_gc must retain dict 1 while kept pack still contains dead dict-1 entries"
+        );
+        let stats = store.gc(GcPolicy::default()).unwrap();
+        assert_eq!(stats.dicts_deleted, 0);
+        assert!(dir.path().join("dicts").join(&d1_file).exists());
+        assert!(store.verify(true).unwrap().ok);
+        assert!(store.scrub(ScrubConfig::default()).unwrap().ok);
+
+        // Re-putting a.json deduplicates against the dead-but-indexed entries in the kept pack;
+        // it MUST remain readable both immediately and after reopening the store!
+        let s_reput = store.put_bytes(&a_json, BTreeMap::new()).unwrap();
+        assert_eq!(store.get_bytes(&s_reput).unwrap(), a_json);
+        assert_eq!(store.get_bytes(&s_keep_b).unwrap(), b_bin);
+        drop(store);
+
+        let mut reopened = CasStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.get_bytes(&s_reput).unwrap(), a_json);
+        assert_eq!(reopened.get_bytes(&s_keep_b).unwrap(), b_bin);
+        assert!(reopened.verify(true).unwrap().ok);
+        assert!(reopened.scrub(ScrubConfig::default()).unwrap().ok);
+
+        // Once s_reput is deleted and the mixed pack is actually compacted (threshold 0.0),
+        // dict 1 has zero references in any remaining pack and IS cleanly pruned.
+        reopened.delete_snapshot(&s_reput).unwrap();
+        let full_plan = reopened
+            .plan_gc(GcPolicy {
+                repack_threshold: 0.0,
+            })
+            .unwrap();
+        assert_eq!(full_plan.dicts_to_delete, 1);
+        let full_gc = reopened
+            .gc(GcPolicy {
+                repack_threshold: 0.0,
+            })
+            .unwrap();
+        assert_eq!(full_gc.dicts_deleted, 1);
+        assert!(!dir.path().join("dicts").join(&d1_file).exists());
+        assert!(reopened.verify(true).unwrap().ok);
+        assert!(reopened.scrub(ScrubConfig::default()).unwrap().ok);
+    }
+
+    // Scenario 2: `repack(min_pack_fill_ratio = 0.0)` keeps the mixed pack.
+    {
+        let dir = TempDir::new().unwrap();
+        let (mut store, a_json, b_bin, d1_file, s_keep_b) =
+            setup_mixed_pack_after_dict_rotation(dir.path(), false);
+
+        let policy = RepackPolicy {
+            min_pack_fill_ratio: 0.0,
+            ..RepackPolicy::default()
+        };
+        let plan = store.plan_repack(policy).unwrap();
+        assert_eq!(
+            plan.dicts_to_delete, 0,
+            "plan_repack must retain dict 1 while mixed pack is kept"
+        );
+        let stats = store.repack(policy).unwrap();
+        assert_eq!(stats.dicts_deleted, 0);
+        assert!(dir.path().join("dicts").join(&d1_file).exists());
+        assert!(store.verify(true).unwrap().ok);
+        assert!(store.scrub(ScrubConfig::default()).unwrap().ok);
+
+        let s_reput = store.put_bytes(&a_json, BTreeMap::new()).unwrap();
+        drop(store);
+        let mut reopened = CasStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.get_bytes(&s_reput).unwrap(), a_json);
+        assert_eq!(reopened.get_bytes(&s_keep_b).unwrap(), b_bin);
+        assert!(reopened.verify(true).unwrap().ok);
+        assert!(reopened.scrub(ScrubConfig::default()).unwrap().ok);
+    }
+
+    // Scenario 3: `repack(max_bytes_budget = Some(1))` at default `min_pack_fill_ratio = 0.50`
+    // with a fully-dead pack consuming the budget so the mixed pack is kept.
+    {
+        let dir = TempDir::new().unwrap();
+        let (mut store, a_json, b_bin, d1_file, s_keep_b) =
+            setup_mixed_pack_after_dict_rotation(dir.path(), true);
+
+        let policy = RepackPolicy {
+            max_bytes_budget: Some(1),
+            ..RepackPolicy::default()
+        };
+        let plan = store.plan_repack(policy).unwrap();
+        assert!(plan.budget_capped);
+        assert!(plan.packs_to_delete >= 1);
+        assert_eq!(
+            plan.dicts_to_delete, 0,
+            "budget-capped plan_repack must retain dict 1 for kept mixed pack"
+        );
+        let stats = store.repack(policy).unwrap();
+        assert_eq!(stats.dicts_deleted, 0);
+        assert!(dir.path().join("dicts").join(&d1_file).exists());
+        assert!(store.verify(true).unwrap().ok);
+        assert!(store.scrub(ScrubConfig::default()).unwrap().ok);
+
+        let s_reput = store.put_bytes(&a_json, BTreeMap::new()).unwrap();
+        drop(store);
+        let mut reopened = CasStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.get_bytes(&s_reput).unwrap(), a_json);
+        assert_eq!(reopened.get_bytes(&s_keep_b).unwrap(), b_bin);
+        assert!(reopened.verify(true).unwrap().ok);
+        assert!(reopened.scrub(ScrubConfig::default()).unwrap().ok);
+    }
+}
+
+#[test]
+fn repack_recompress_with_active_dict_converges_and_budgeted_loop_terminates() {
+    let dir = TempDir::new().unwrap();
+    let cfg = StoreConfig {
+        chunker: ChunkerConfig::new(1024, 2048, 8192, 2).unwrap(),
+        compression_level: 3,
+        pack_target_bytes: 512 * 1024,
+    };
+    let mut store = CasStore::create(dir.path(), cfg).unwrap();
+
+    // Populate multiple mixed packs, each holding BOTH compressible JSON chunks
+    // (`Zstd`) and incompressible random chunks (`Raw`).
+    let mut live = Vec::new();
+    for idx in 0..5u64 {
+        let mut doc = json_telemetry_doc(100 + idx, 140);
+        doc.extend_from_slice(&prng_bytes(0x7000 + idx, 48 * 1024));
+        let id = store.put_bytes(&doc, BTreeMap::new()).unwrap();
+        live.push((id, doc));
+    }
+
+    // Train dictionary 1 (activated).
+    let d1 = store.train_dictionary(256, 16 * 1024).unwrap();
+    assert_eq!(d1.id, 1);
+
+    let recompress_only = RepackPolicy {
+        min_pack_fill_ratio: 0.0,
+        repack_threshold: 1.0,
+        recompress_with_active_dict: true,
+        ..RepackPolicy::default()
+    };
+
+    // Pass 1 converts all Zstd chunks to ZstdDict(1) (or Raw fallback), leaving Raw chunks terminal.
+    let plan1 = store.plan_repack(recompress_only).unwrap();
+    assert!(plan1.chunks_to_reencode > 0);
+    assert!(plan1.chunks_to_copy_verbatim > 0);
+    let stats1 = store.repack(recompress_only).unwrap();
+    assert_eq!(stats1.chunks_reencoded, plan1.chunks_to_reencode);
+    assert!(stats1.packs_created >= 1);
+
+    // Pass 2 MUST be an exact no-op (Raw chunks are never re-selected).
+    let plan2 = store.plan_repack(recompress_only).unwrap();
+    assert_eq!(plan2.packs_to_compact, 0);
+    assert_eq!(plan2.chunks_to_reencode, 0);
+    assert!(!plan2.budget_capped);
+    let stats2 = store.repack(recompress_only).unwrap();
+    assert_eq!(stats2.chunks_reencoded, 0);
+    assert_eq!(stats2.packs_created, 0);
+    assert_eq!(stats2.packs_deleted, 0);
+    assert_all_live_intact(dir.path(), &live);
+
+    // Add more mixed packs using dict 1, then rotate to dictionary 2 and drive a
+    // byte-budgeted incremental loop (`max_bytes_budget = Some(1)`) while `budget_capped`
+    // or work remains — proving bounded convergence without infinite rewrites!
+    for idx in 5..9u64 {
+        let mut doc = json_telemetry_doc(100 + idx, 140);
+        doc.extend_from_slice(&prng_bytes(0x7000 + idx, 32 * 1024));
+        let id = store.put_bytes(&doc, BTreeMap::new()).unwrap();
+        live.push((id, doc));
+    }
+    let d2 = store.train_dictionary(256, 16 * 1024).unwrap();
+    assert_eq!(d2.id, 2);
+
+    let budgeted_policy = RepackPolicy {
+        min_pack_fill_ratio: 0.0,
+        repack_threshold: 1.0,
+        recompress_with_active_dict: true,
+        max_bytes_budget: Some(1),
+        ..RepackPolicy::default()
+    };
+    let initial_packs = store.list_packs().unwrap().len();
+    let max_iters = initial_packs + 2;
+    let mut iters = 0usize;
+    loop {
+        let plan = store.plan_repack(budgeted_policy).unwrap();
+        if plan.packs_to_compact == 0 && plan.packs_to_delete == 0 && plan.dicts_to_delete == 0 {
+            assert!(!plan.budget_capped);
+            assert_eq!(plan.chunks_to_reencode, 0);
+            break;
+        }
+        iters += 1;
+        assert!(
+            iters <= max_iters,
+            "budgeted recompress loop failed to converge within {max_iters} iterations (plan={plan:?})"
+        );
+        let st = store.repack(budgeted_policy).unwrap();
+        assert_eq!(st.chunks_reencoded, plan.chunks_to_reencode);
+        assert_eq!(st.packs_repacked, plan.packs_to_compact);
+    }
+    assert!(iters >= 2, "expected multiple budgeted passes, ran {iters}");
+    assert!(!dir.path().join("dicts").join(&d1.filename).exists());
+    assert!(dir.path().join("dicts").join(&d2.filename).exists());
+    assert!(store.verify(true).unwrap().ok);
+    assert!(store.scrub(ScrubConfig::default()).unwrap().ok);
+    assert_all_live_intact(dir.path(), &live);
 }

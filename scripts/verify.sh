@@ -156,8 +156,17 @@ for ln in lines:
 Path(sys.argv[2]).write_text("\n".join(out) + "\n", "utf-8")
 PY
 
-  if uv pip install --python "${venv_py}" --no-deps --require-hashes -r "${hashed_nomat}" >/dev/null 2>&1 </dev/null; then
+  local hash_err="${work_dir}/dev-hashed-install.err"
+  if uv pip install --python "${venv_py}" --no-deps --require-hashes -r "${hashed_nomat}" >"${hash_err}" 2>&1 </dev/null; then
     return 0
+  fi
+  if grep -qiE "wasn't found in the cache|not found in the cache|not available in the cache" "${hash_err}" \
+    && ! grep -qiE "hash.*mismatch|does not match|expected.*hash" "${hash_err}"; then
+    echo "    NOTE: offline uv cache lacks raw wheel archive(s) for --require-hashes; falling back to locked --no-hashes install" >&2
+  else
+    cat "${hash_err}" >&2
+    echo "FAIL: offline --require-hashes dev install failed (refusing fallback on non-cache-miss error)" >&2
+    return 1
   fi
 
   local nohash_all="${work_dir}/dev-nohash-all.txt"
@@ -201,12 +210,35 @@ if [ -f "${ROOT}/pyproject.toml" ]; then
     install_dev_reqs "${BUILD_VENV}/bin/python" 0 "${WORK_TMP}"
     "${BUILD_VENV}/bin/maturin" build --release --locked --out "${WORK_TMP}" </dev/null
   else
-    # Offline mode: try cached maturin first, otherwise build extension cdylib directly and
-    # package a standards-compliant PEP-427 cp312-abi3 wheel via Python stdlib.
+    # Offline mode: try locked + hash-verified cached maturin first, otherwise build
+    # the extension cdylib directly and package a PEP-427 cp312-abi3 wheel via stdlib.
     export UV_PYTHON="3.12"
     BUILD_VENV="${WORK_TMP}/build-venv"
     uv venv --python 3.12 "${BUILD_VENV}" </dev/null
-    if uv pip install --python "${BUILD_VENV}/bin/python" maturin >/dev/null 2>&1 </dev/null; then
+    uv export --locked --no-emit-project --only-group dev --format requirements-txt -o "${WORK_TMP}/dev-all-for-maturin.txt" >/dev/null </dev/null
+    python3 -I -B - "${WORK_TMP}/dev-all-for-maturin.txt" "${WORK_TMP}/maturin-hashed.txt" <<'PY'
+import sys
+from pathlib import Path
+
+lines = Path(sys.argv[1]).read_text("utf-8").splitlines()
+out: list[str] = []
+keep = False
+for ln in lines:
+    stripped = ln.strip()
+    if keep:
+        if stripped.startswith("--hash="):
+            out.append(ln)
+            if not stripped.endswith("\\"):
+                keep = False
+            continue
+        keep = False
+    if stripped.startswith("maturin=="):
+        out.append(ln)
+        keep = stripped.endswith("\\")
+Path(sys.argv[2]).write_text(("\n".join(out) + "\n") if out else "", "utf-8")
+PY
+    if [ -s "${WORK_TMP}/maturin-hashed.txt" ] \
+      && uv pip install --python "${BUILD_VENV}/bin/python" --no-deps --require-hashes -r "${WORK_TMP}/maturin-hashed.txt" >/dev/null 2>&1 </dev/null; then
       echo "==> [verify] build cp312-abi3 wheel with cached offline maturin"
       "${BUILD_VENV}/bin/maturin" build --release --locked --out "${WORK_TMP}" </dev/null
     else

@@ -16,22 +16,29 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 /// Escape ASCII control characters (`0x00..=0x1f`, `0x7f`, including ESC `0x1b`),
-/// Unicode C1 controls (`U+0080..=U+009F`), and Unicode bidirectional override /
-/// isolate controls (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+061C`, `U+200E`,
-/// `U+200F`) before printing untrusted paths, tags, or messages to a terminal.
+/// Unicode C1 controls (`U+0080..=U+009F`), line/paragraph separators (`U+2028`,
+/// `U+2029`), and invisible/bidirectional format controls (`U+00AD`, `U+061C`,
+/// `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060..=U+206F`, `U+FEFF`,
+/// `U+FFF9..=U+FFFB`) before printing untrusted paths, tags, or messages.
 pub fn sanitize_terminal_str(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         let cp = ch as u32;
         let is_ascii_ctrl = cp <= 0x1F || cp == 0x7F;
         let is_c1_ctrl = (0x0080..=0x009F).contains(&cp);
-        let is_bidi_ctrl = matches!(
+        let is_format_or_sep = matches!(
             cp,
-            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+            0x00AD
+                | 0x061C
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
         );
         if is_ascii_ctrl {
             out.push_str(&format!("\\x{cp:02x}"));
-        } else if is_c1_ctrl || is_bidi_ctrl {
+        } else if is_c1_ctrl || is_format_or_sep {
             out.push_str(&format!("\\u{{{cp:04x}}}"));
         } else {
             out.push(ch);
@@ -332,13 +339,22 @@ fn write_findings<W: Write>(
     Ok(())
 }
 
-pub fn print_scrub_report(report: &ScrubReport) -> io::Result<()> {
+fn scrub_status_label(ok: bool, deep: bool) -> &'static str {
+    match (ok, deep) {
+        (true, true) => "OK",
+        (true, false) => "OK (structure-only)",
+        (false, true) => "FAILED",
+        (false, false) => "FAILED (structure-only)",
+    }
+}
+
+pub fn print_scrub_report(report: &ScrubReport, deep: bool) -> io::Result<()> {
     let stdout = io::stdout();
     let mut w = BufWriter::new(stdout.lock());
     writeln!(
         w,
         "SCRUB {} gen={} threads={} packs={} dicts={} snapshots={} chunks={} bytes={}B orphans={} tmp={} elapsed={:.2}ms",
-        if report.ok { "OK" } else { "FAILED" },
+        scrub_status_label(report.ok, deep),
         report.generation,
         report.threads_used,
         report.packs_scrubbed,
@@ -354,13 +370,13 @@ pub fn print_scrub_report(report: &ScrubReport) -> io::Result<()> {
     w.flush()
 }
 
-pub fn print_pack_scrub_result(res: &PackScrubResult) -> io::Result<()> {
+pub fn print_pack_scrub_result(res: &PackScrubResult, deep: bool) -> io::Result<()> {
     let stdout = io::stdout();
     let mut w = BufWriter::new(stdout.lock());
     writeln!(
         w,
         "SCRUB PACK {} path={} pack_id={} entries={} bytes={}B chunks={} unverifiable_missing_dict={} elapsed={:.2}ms",
-        if res.ok { "OK" } else { "FAILED" },
+        scrub_status_label(res.ok, deep),
         sanitize_terminal_str(&res.path),
         res.pack_id
             .map(|p| p.to_string())

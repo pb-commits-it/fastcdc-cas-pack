@@ -12,8 +12,8 @@ use fastcdc_cas_core::merkle::{
     compute_chunks_merkle_root, compute_entry_leaf, compute_snapshot_merkle_root, MERKLE_NODE_TAG,
 };
 use fastcdc_cas_core::{
-    CasStore, ChunkerConfig, Error, FileChangeKind, ImportOptions, MerkleProof, SnapshotId,
-    StoreConfig, MAX_CHUNK_SIZE,
+    CasStore, ChunkerConfig, Error, FileChangeKind, GcPolicy, ImportOptions, MerkleProof,
+    ScrubConfig, SnapshotId, StoreConfig, MAX_CHUNK_SIZE,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -1113,4 +1113,143 @@ fn read_blob_to_writer_streams_exact_bytes_and_verifies_blake3() {
     let res = reopened.read_blob_to_writer(&snap_id, &mut bad_sink);
     assert!(matches!(res, Err(Error::Corruption(_))));
     let _unique_check: HashSet<ChunkId> = HashSet::new();
+}
+
+#[test]
+fn pinned_full_and_delta_bundle_import_succeeds_after_dict_rotation_and_gc() {
+    let cfg = StoreConfig {
+        chunker: ChunkerConfig::new(1024, 2048, 8192, 2).unwrap(),
+        compression_level: 3,
+        pack_target_bytes: 512 * 1024,
+    };
+
+    let make_json = |seed: u64, n: usize| -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..n {
+            let salt = (seed * 10_000 + i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            out.extend_from_slice(
+                format!(
+                    "{{\"service\":\"bundle-node\",\"env\":\"prod\",\"region\":\"us-east-1\",\"seq\":{i},\"status\":\"ok\",\"digest\":\"{salt:016x}\"}}\n"
+                )
+                .as_bytes(),
+            );
+        }
+        out
+    };
+
+    let seed_json = make_json(1, 500);
+    let a_json = make_json(2, 160);
+    let b_bin = prng_bytes(0x5eed_b10b, 140 * 1024);
+    let c_extra = make_json(3, 60);
+
+    let setup_post_gc_dst = |dst_path: &Path| -> (CasStore, SnapshotId, String) {
+        let mut dst = CasStore::create(dst_path, cfg).unwrap();
+        let s_seed = dst.put_bytes(&seed_json, BTreeMap::new()).unwrap();
+        let d1 = dst.train_dictionary(256, 16 * 1024).unwrap();
+        assert_eq!(d1.id, 1);
+
+        let mix_tree = TempDir::new().unwrap();
+        fs::write(mix_tree.path().join("a.json"), &a_json).unwrap();
+        fs::write(mix_tree.path().join("b.bin"), &b_bin).unwrap();
+        let s_mixed = dst.put_directory(mix_tree.path(), BTreeMap::new()).unwrap();
+        let s_base_dst = dst.put_bytes(&b_bin, BTreeMap::new()).unwrap();
+        let _d2 = dst.train_dictionary(256, 16 * 1024).unwrap();
+        dst.delete_snapshot(&s_mixed).unwrap();
+        dst.delete_snapshot(&s_seed).unwrap();
+
+        let gc_stats = dst.gc(GcPolicy::default()).unwrap();
+        assert_eq!(gc_stats.dicts_deleted, 0);
+        assert!(dst_path.join("dicts").join(&d1.filename).exists());
+        (dst, s_base_dst, d1.filename)
+    };
+
+    // Build independent source store and export BOTH:
+    // - a pinned full bundle of `a_json`, and
+    // - a pinned incremental delta bundle from `b_bin` -> `{a.json, b.bin, c.json}`.
+    let src_dir = TempDir::new().unwrap();
+    let mut src = CasStore::create(src_dir.path(), cfg).unwrap();
+    let src_a_id = src.put_bytes(&a_json, BTreeMap::new()).unwrap();
+    let src_base_id = src.put_bytes(&b_bin, BTreeMap::new()).unwrap();
+
+    let target_tree = TempDir::new().unwrap();
+    fs::write(target_tree.path().join("a.json"), &a_json).unwrap();
+    fs::write(target_tree.path().join("b.bin"), &b_bin).unwrap();
+    fs::write(target_tree.path().join("c.json"), &c_extra).unwrap();
+    let src_delta_target_id = src
+        .put_directory(target_tree.path(), BTreeMap::new())
+        .unwrap();
+
+    let mut full_bundle = Vec::new();
+    src.export_snapshot_stream(&src_a_id, None, &mut full_bundle)
+        .unwrap();
+    let mut delta_bundle = Vec::new();
+    let delta_exp = src
+        .export_snapshot_stream(&src_delta_target_id, Some(&src_base_id), &mut delta_bundle)
+        .unwrap();
+    assert!(delta_exp.chunks_skipped_from_base > 0);
+
+    // Case A: Pinned full bundle import into post-GC dst where `a_json`'s dict-1 chunks are dead
+    // in a kept pack -> reused chunks remain readable after reopen and pass deep verify/scrub!
+    {
+        let dst_dir = TempDir::new().unwrap();
+        let (mut dst, s_base_dst, _d1_file) = setup_post_gc_dst(dst_dir.path());
+        assert_eq!(
+            src.snapshot_merkle_root(&src_base_id).unwrap(),
+            dst.snapshot_merkle_root(&s_base_dst).unwrap()
+        );
+        let full_imp = dst
+            .import_snapshot_stream(
+                Cursor::new(&full_bundle),
+                ImportOptions {
+                    expected_snapshot_id: Some(src_a_id),
+                    max_total_bytes: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(full_imp.snapshot_id, src_a_id);
+        assert_eq!(full_imp.chunks_imported, 0);
+        assert!(full_imp.chunks_reused_existing > 0);
+        assert_eq!(dst.get_bytes(&src_a_id).unwrap(), a_json);
+        drop(dst);
+
+        let mut reopened = CasStore::open(dst_dir.path()).unwrap();
+        assert_eq!(reopened.get_bytes(&src_a_id).unwrap(), a_json);
+        assert!(reopened.verify(true).unwrap().ok);
+        assert!(reopened.scrub(ScrubConfig::default()).unwrap().ok);
+    }
+
+    // Case B: Pinned incremental delta bundle import into a fresh post-GC dst where `a_json`'s
+    // dict-1 chunks are dead in a kept pack and `b_bin` is live -> reuses `a_json` dict-1 chunks,
+    // imports `c_extra`, restores all 3 files bit-identically after reopen, and passes verify/scrub!
+    {
+        let dst_dir = TempDir::new().unwrap();
+        let (mut dst, _s_base_dst, _d1_file) = setup_post_gc_dst(dst_dir.path());
+        let delta_imp = dst
+            .import_snapshot_stream(
+                Cursor::new(&delta_bundle),
+                ImportOptions {
+                    expected_snapshot_id: Some(src_delta_target_id),
+                    max_total_bytes: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(delta_imp.snapshot_id, src_delta_target_id);
+        assert!(delta_imp.chunks_reused_existing > 0);
+        assert!(delta_imp.chunks_imported > 0);
+        drop(dst);
+
+        let mut reopened = CasStore::open(dst_dir.path()).unwrap();
+        let restore_dir = TempDir::new().unwrap();
+        reopened
+            .restore_directory(&src_delta_target_id, restore_dir.path())
+            .unwrap();
+        assert_eq!(fs::read(restore_dir.path().join("a.json")).unwrap(), a_json);
+        assert_eq!(fs::read(restore_dir.path().join("b.bin")).unwrap(), b_bin);
+        assert_eq!(
+            fs::read(restore_dir.path().join("c.json")).unwrap(),
+            c_extra
+        );
+        assert!(reopened.verify(true).unwrap().ok);
+        assert!(reopened.scrub(ScrubConfig::default()).unwrap().ok);
+    }
 }

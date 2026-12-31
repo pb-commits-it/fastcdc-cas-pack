@@ -122,16 +122,48 @@ def allowed_ip(ip: str) -> bool:
     )
 
 
-tracked_res = subprocess.run(
-    ["git", "-C", str(root), "ls-files"],
+in_git = subprocess.run(
+    ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
     stdin=subprocess.DEVNULL,
     capture_output=True,
     text=True,
     check=False,
 )
-if tracked_res.returncode != 0:
-    raise SystemExit(f"FAIL: git ls-files exited {tracked_res.returncode}")
-tracked = tracked_res.stdout.splitlines()
+if in_git.returncode == 0 and in_git.stdout.strip() == "true":
+    tracked_res = subprocess.run(
+        ["git", "-C", str(root), "ls-files"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if tracked_res.returncode != 0:
+        raise SystemExit(f"FAIL: git ls-files exited {tracked_res.returncode}")
+    tracked = tracked_res.stdout.splitlines()
+else:
+    print(
+        f"NOTE: {root} is not a git worktree; scanning directory tree (git commit-message scan skipped)",
+        file=sys.stderr,
+    )
+    skip_dirs = {
+        ".git",
+        ".toolchain",
+        "target",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+    tracked = []
+    for p in sorted(root.rglob("*")):
+        rel_parts = p.relative_to(root).parts
+        if any(part in skip_dirs for part in rel_parts):
+            continue
+        if rel_parts and rel_parts[0] == ".github":
+            tracked.append(p.relative_to(root).as_posix())
+            continue
+        if p.is_file() and not p.is_symlink():
+            tracked.append(p.relative_to(root).as_posix())
 
 hits: list[str] = []
 for rel in tracked:

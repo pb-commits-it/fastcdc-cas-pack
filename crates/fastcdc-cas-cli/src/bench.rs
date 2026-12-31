@@ -1232,13 +1232,19 @@ pub fn run_full_bench(
     })
 }
 
-pub fn print_human_report(r: &FullBenchReport) {
-    println!("=== fastcdc-cas-pack Benchmark Report ===");
-    println!(
+pub fn print_human_report(r: &FullBenchReport) -> std::io::Result<()> {
+    use std::io::{self, BufWriter, Write};
+
+    let stdout = io::stdout();
+    let mut w = BufWriter::new(stdout.lock());
+    writeln!(w, "=== fastcdc-cas-pack Benchmark Report ===")?;
+    writeln!(
+        w,
         "CPU: {} | load: {} | GPU: {}",
         r.cpu_model, r.host_load_avg, r.gpu
-    );
-    println!(
+    )?;
+    writeln!(
+        w,
         "\n[1] Single-Core FastCDC ({} MiB PRNG, {}/{}/{} NC=2, CV(NC=2)={:.3} vs CV(NC=0)={:.3})",
         r.chunk_bench.backends[0].buffer_bytes / (1024 * 1024),
         r.chunk_bench.config.min_size,
@@ -1246,9 +1252,10 @@ pub fn print_human_report(r: &FullBenchReport) {
         r.chunk_bench.config.max_size,
         r.chunk_bench.nc2_cv,
         r.chunk_bench.nc0_cv
-    );
+    )?;
     for b in &r.chunk_bench.backends {
-        println!(
+        writeln!(
+            w,
             "  {:<6}  {:>6.2} GB/s  ({:.4}s)  chunks={}  mean={:.0}B  checksum={}",
             b.backend,
             b.median_gb_per_sec,
@@ -1256,45 +1263,54 @@ pub fn print_human_report(r: &FullBenchReport) {
             b.chunk_count,
             b.mean_chunk_bytes,
             b.cut_checksum
-        );
+        )?;
     }
-    println!(
+    writeln!(
+        w,
         "\n[2] Mmap Fanout Index Lookup ({} entries): {:.3} us ({:.0} ns/lookup)",
         r.mmap_lookup.entry_count, r.mmap_lookup.avg_lookup_us, r.mmap_lookup.avg_lookup_ns
-    );
-    println!("\n[3] 50-Version Deduplication & Ingest Throughput (total on-disk bytes)");
+    )?;
+    writeln!(
+        w,
+        "\n[3] 50-Version Deduplication & Ingest Throughput (total on-disk bytes)"
+    )?;
     for c in &r.corpora {
-        println!(
+        writeln!(
+            w,
             "  Corpus: {} ({} versions, {:.2} MiB logical)",
             c.corpus,
             c.versions,
             c.logical_bytes as f64 / (1024.0 * 1024.0)
-        );
+        )?;
         for m in [
             &c.tar_gzip,
             &c.fixed_16k_cas,
             &c.fastcdc_cas,
             &c.fastcdc_cas_dict,
         ] {
-            println!(
+            writeln!(
+                w,
                 "    {:<17}  stored={:>9} B ({:>6.2} MiB)  ratio={:>6.2}x  ingest={:>7.1} MB/s",
                 m.method,
                 m.stored_bytes,
                 m.stored_bytes as f64 / (1024.0 * 1024.0),
                 m.reduction_ratio,
                 m.ingest_mb_per_sec
-            );
+            )?;
         }
-        println!(
+        writeln!(
+            w,
             "    -> vs tar+gzip: {:.2}x smaller | vs fixed-16K: {:.2}x smaller | dict vs plain: {:+.1}%",
             c.vs_tar_gzip_factor, c.vs_fixed_block_factor, c.dict_vs_plain_savings_pct
-        );
+        )?;
     }
-    println!(
+    writeln!(
+        w,
         "\n[4] Roaring-Bitmap Mark-Sweep GC ({}: delete {}/{} versions)",
         r.gc_bench.corpus, r.gc_bench.versions_deleted, r.gc_bench.versions_total
-    );
-    println!(
+    )?;
+    writeln!(
+        w,
         "  before={} B -> after={} B (reclaimed={} B, {:.1}% of unreachable) in {:.2} ms | bitmap={} B | deep_verify={}",
         r.gc_bench.bytes_before,
         r.gc_bench.bytes_after,
@@ -1303,9 +1319,10 @@ pub fn print_human_report(r: &FullBenchReport) {
         r.gc_bench.elapsed_ms,
         r.gc_bench.roaring_bitmap_bytes,
         r.gc_bench.verify_deep_ok
-    );
-    println!("\n[5] Multi-Pack Coalescing & Active-Dict Repack");
-    println!(
+    )?;
+    writeln!(w, "\n[5] Multi-Pack Coalescing & Active-Dict Repack")?;
+    writeln!(
+        w,
         "  packs: {} -> {} | bytes: {} B -> {} B | elapsed={:.2} ms ({:.1} MB/s)",
         r.repack_bench.packs_before,
         r.repack_bench.packs_after,
@@ -1313,9 +1330,10 @@ pub fn print_human_report(r: &FullBenchReport) {
         r.repack_bench.bytes_after,
         r.repack_bench.elapsed_ms,
         r.repack_bench.throughput_mb_per_sec
-    );
-    println!("\n[6] Parallel Deep Pack Integrity Scrub");
-    println!(
+    )?;
+    writeln!(w, "\n[6] Parallel Deep Pack Integrity Scrub")?;
+    writeln!(
+        w,
         "  chunks={} ({:.2} MiB raw) | 1T={:.2} ms vs {}T={:.2} ms ({:.2}x speedup, {:.1} MB/s)",
         r.scrub_bench.chunks_scrubbed,
         r.scrub_bench.bytes_scrubbed as f64 / (1024.0 * 1024.0),
@@ -1324,16 +1342,21 @@ pub fn print_human_report(r: &FullBenchReport) {
         r.scrub_bench.parallel_ms,
         r.scrub_bench.speedup_factor,
         r.scrub_bench.parallel_mb_per_sec
-    );
-    println!("\n[7] Semantic Snapshot Diff & Incremental Delta Bundle (v48 -> v49)");
-    println!(
+    )?;
+    writeln!(
+        w,
+        "\n[7] Semantic Snapshot Diff & Incremental Delta Bundle (v48 -> v49)"
+    )?;
+    writeln!(
+        w,
         "  diff={:.2} ms | full={} B -> delta={} B ({:.1}% smaller) | delta_import={:.2} ms",
         r.diff_bundle_bench.diff_ms,
         r.diff_bundle_bench.full_bundle_bytes,
         r.diff_bundle_bench.delta_bundle_bytes,
         r.diff_bundle_bench.delta_savings_pct,
         r.diff_bundle_bench.import_ms
-    );
+    )?;
+    w.flush()
 }
 
 #[cfg(test)]

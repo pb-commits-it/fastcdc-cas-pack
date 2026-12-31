@@ -22,7 +22,7 @@ Content-defined chunking (CDC) solves the byte-shift problem of fixed-block dedu
    - Single-file write-once layout: 32 B `FCDCPCK1` header, contiguous chunk payloads (`Raw` / `Zstd` / `ZstdDict`) + `0..7` B 8-byte alignment padding, sorted 64 B cache-line index entries, 1024 B 256-entry `u32` prefix fanout table, and 72 B `FCDCFTR1` BLAKE3-authenticated footer.
    - `PackReader::open` opens with `O_NONBLOCK | O_CLOEXEC`, verifies `fstat` regular-file status (`is_file()`) and `file_len >= 1128` before `mmap` (never blocking on FIFOs), authenticates `index_blake3` over header + index + fanout + footer prefix, and validates fanout monotonicity, strict sort order, payload slice bounds, and codec/dict invariants in one pass. Zero-copy lookups run in tens of nanoseconds via fanout-narrowed binary search.
    - Payload reads verify stored-payload `CRC32C` **before** fixed-buffer `zstd_safe::DCtx::decompress` / `decompress_using_ddict` (`WindowLogMax = 25`, `32 MiB` defence-in-depth, into an exact pre-validated `raw_len <= 16 MiB` buffer — never unbounded `zstd::decode_all`), followed by end-to-end `BLAKE3(plaintext) == ChunkId` verification after decompression.
-   - Standalone untrusted `.pack` scrubbing (`scrub_pack_file` / `fastcdc-pack scrub --pack-file`) **never uses `mmap`**: it opens with `O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW`, reads bounded bytes into an owned buffer via `File::take(max_pack_bytes + 1)`, enforces caller-supplied `--max-pack-bytes` (default `512 MiB`) and `--max-pack-entries` (default `4,000,000`) budgets, and reports overruns as error-severity `BudgetExceeded` findings so unscrubbed files never exit `0`.
+   - Standalone untrusted `.pack` scrubbing (`scrub_pack_file` / `fastcdc-pack scrub --pack-file`) **never uses `mmap`**: it opens with `O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW`, reads bounded bytes into an owned buffer via `File::take(max_pack_bytes + 1)`, defaults to full payload verification (`--shallow` opts into structure-only verification), enforces caller-supplied `--max-pack-bytes` (default `512 MiB`) and `--max-pack-entries` (default `4,000,000`) budgets, and reports overruns as error-severity `BudgetExceeded` findings so over-budget or corrupted files never exit `0`.
 
 3. **Zstd Dictionary Trainer, Multi-Pack Coalescing & Incremental Repack**
    - Deterministic reservoir sampling (Algorithm R) trains bounded Zstd dictionaries (`<= 4 MiB`) over stored chunks, stores immutable `.zdict` files with BLAKE3 verification in the manifest, caches prepared `CDict`/`DDict` objects, and falls back adaptively to `Codec::Raw` whenever compression does not shrink a chunk.
@@ -160,8 +160,8 @@ cargo build --release --locked
 ./target/release/fastcdc-pack import ./repo-b ./v2.delta.bundle --expect <v2-id> --max-total-bytes 4294967296 --json
 ./target/release/fastcdc-pack gc ./repo --dry-run --json
 ./target/release/fastcdc-pack repack ./repo --recompress-dict --min-fill-ratio 0.5 --json
-./target/release/fastcdc-pack scrub ./repo --deep --threads 0 --json
-./target/release/fastcdc-pack scrub --pack-file ./repo/packs/pack-*.pack --repo ./repo --deep --json
+./target/release/fastcdc-pack scrub ./repo --threads 0 --json            # deep payload scrub by default (pass --shallow for structure-only)
+./target/release/fastcdc-pack scrub --pack-file ./repo/packs/pack-*.pack --repo ./repo --json
 ```
 
 ### Reproduce Benchmarks & SVG Plates

@@ -2,9 +2,14 @@
 //! repack, and active-dictionary recompression with crash-safe 2-phase commit.
 
 use crate::fsync::{CrashHook, NoopCrashHook, RepoLock};
-use crate::gc::{execute_unlink_list, seal_compacted_pack, GcPolicy, ReachabilityMark, SweepKind};
+use crate::gc::{
+    collect_all_pack_dict_ids, execute_unlink_list, seal_compacted_pack, GcPolicy,
+    ReachabilityMark, SweepKind,
+};
 use crate::manifest::PackMeta;
-use crate::pack::{Codec, PackWriter, DEFAULT_MAX_WRITE_PACK_ENTRIES, PACK_ENTRY_LEN};
+use crate::pack::{
+    Codec, PackIndexEntry, PackWriter, DEFAULT_MAX_WRITE_PACK_ENTRIES, PACK_ENTRY_LEN,
+};
 use crate::store::{
     compute_total_disk_bytes, open_packs_and_dicts, write_manifest_and_swap_current, CasStore,
 };
@@ -63,7 +68,9 @@ pub struct RepackPolicy {
     pub min_pack_fill_ratio: f64,
     /// Minimum dead-chunk fraction (`0.0..=1.0`) required to compact a partially-live pack.
     pub repack_threshold: f64,
-    /// Re-encode surviving chunks not yet compressed with `active_dict_id` using the active dict.
+    /// Re-encode surviving `Zstd` and old-dictionary `ZstdDict` chunks using `active_dict_id`.
+    ///
+    /// `Raw` chunks are treated as terminal so repeated or byte-budgeted runs converge cleanly.
     pub recompress_with_active_dict: bool,
     /// Optional upper bound on cumulative input pack `file_bytes` processed in one run.
     ///
@@ -194,6 +201,22 @@ impl PackCandidate {
     }
 }
 
+/// Return whether a surviving chunk is eligible for active-dictionary recompression.
+///
+/// `Codec::Raw` chunks are terminal (incompressible fallback), so repeated or
+/// byte-budgeted recompress runs converge in bounded steps.
+#[inline]
+fn chunk_needs_reencode(entry: &PackIndexEntry, active_dict_id: Option<u32>) -> bool {
+    let Some(did) = active_dict_id else {
+        return false;
+    };
+    match entry.codec {
+        Codec::Raw => false,
+        Codec::Zstd => true,
+        Codec::ZstdDict => entry.dict_id != did,
+    }
+}
+
 struct ComputedRepackPlan {
     plan: RepackPlan,
     target_pack_bytes: u64,
@@ -241,6 +264,10 @@ impl CasStore {
         let mut packs_to_delete = 0usize;
         let mut estimated_reclaimable_bytes = sweep_reclaim_bytes;
         let mut packs = Vec::with_capacity(sorted_packs.len());
+        let mut retained_dicts: HashSet<u32> = HashSet::new();
+        if let Some(active_id) = self.manifest.active_dict_id {
+            retained_dicts.insert(active_id);
+        }
 
         for pmeta in &sorted_packs {
             let pid = pmeta.pack_id;
@@ -269,9 +296,17 @@ impl CasStore {
                 packs_to_compact += 1;
                 let reclaim = pmeta.file_bytes.saturating_sub(live_stored_bytes);
                 estimated_reclaimable_bytes = estimated_reclaimable_bytes.saturating_add(reclaim);
+                for entry_idx in bm.iter() {
+                    if let Some(entry) = reader.entry_at(entry_idx) {
+                        if entry.codec == Codec::ZstdDict {
+                            retained_dicts.insert(entry.dict_id);
+                        }
+                    }
+                }
                 PackPlanAction::Compact
             } else {
                 packs_to_keep += 1;
+                collect_all_pack_dict_ids(reader, &mut retained_dicts);
                 PackPlanAction::Keep
             };
 
@@ -289,7 +324,7 @@ impl CasStore {
 
         let mut dicts_removed_from_manifest = 0usize;
         for dmeta in &self.manifest.dictionaries {
-            if !mark.live_dicts.contains(&dmeta.id) {
+            if !retained_dicts.contains(&dmeta.id) {
                 dicts_removed_from_manifest += 1;
                 estimated_reclaimable_bytes =
                     estimated_reclaimable_bytes.saturating_add(dmeta.size_bytes as u64);
@@ -415,8 +450,7 @@ impl CasStore {
                     }
                     let w = current_writer.as_mut().expect("repack writer active");
 
-                    let should_reencode = active_dict_id
-                        .is_some_and(|did| entry.codec != Codec::ZstdDict || entry.dict_id != did);
+                    let should_reencode = chunk_needs_reencode(&entry, active_dict_id);
                     if should_reencode {
                         let plain = reader.read_entry(&entry, &self.dicts)?;
                         w.add_chunk(
@@ -450,33 +484,23 @@ impl CasStore {
                 }
             }
 
-            // Recompute live_dicts strictly from actual final surviving chunks + active_dict_id.
-            let mut final_live_dicts: HashSet<u32> = HashSet::new();
+            // Recompute retained dictionaries across EVERY entry (live or dead)
+            // in all kept packs, every entry in newly sealed replacement packs,
+            // and `active_dict_id`.
+            let mut final_retained_dicts: HashSet<u32> = HashSet::new();
             if let Some(aid) = next_manifest.active_dict_id {
-                final_live_dicts.insert(aid);
+                final_retained_dicts.insert(aid);
             }
             for pmeta in &computed.kept_packs {
-                let reader = &self.packs[&pmeta.pack_id];
-                let bm = &mark.live_bitmaps[&pmeta.pack_id];
-                for entry_idx in bm.iter() {
-                    if let Some(e) = reader.entry_at(entry_idx) {
-                        if e.codec == Codec::ZstdDict {
-                            final_live_dicts.insert(e.dict_id);
-                        }
-                    }
-                }
+                collect_all_pack_dict_ids(&self.packs[&pmeta.pack_id], &mut final_retained_dicts);
             }
             for (_, new_reader) in &compacted_packs {
-                for (_, e) in new_reader.iter_entries() {
-                    if e.codec == Codec::ZstdDict {
-                        final_live_dicts.insert(e.dict_id);
-                    }
-                }
+                collect_all_pack_dict_ids(new_reader, &mut final_retained_dicts);
             }
 
             let mut final_dict_metas = Vec::new();
             for dmeta in &self.manifest.dictionaries {
-                if final_live_dicts.contains(&dmeta.id) {
+                if final_retained_dicts.contains(&dmeta.id) {
                     final_dict_metas.push(dmeta.clone());
                 } else {
                     retired_dict_files.push(dmeta.filename.clone());
@@ -629,8 +653,7 @@ impl CasStore {
             for entry_idx in bm.iter() {
                 if let Some(entry) = reader.entry_at(entry_idx) {
                     live_raw_bytes = live_raw_bytes.saturating_add(entry.raw_len as u64);
-                    let needs_re = active_dict_id
-                        .is_some_and(|did| entry.codec != Codec::ZstdDict || entry.dict_id != did);
+                    let needs_re = chunk_needs_reencode(&entry, active_dict_id);
                     if needs_re {
                         reencode_chunks += 1;
                     } else {
@@ -751,10 +774,11 @@ impl CasStore {
         let mut chunks_to_reencode = 0u64;
         let mut pack_entries: Vec<PackPlanEntry> = Vec::with_capacity(infos.len());
 
-        // Track predicted live dictionaries after repack.
-        let mut predicted_live_dicts: HashSet<u32> = HashSet::new();
+        // Track predicted retained dictionaries after repack (every entry of kept packs,
+        // verbatim-copied entries of compacted packs, and `active_dict_id`).
+        let mut predicted_retained_dicts: HashSet<u32> = HashSet::new();
         if let Some(aid) = self.manifest.active_dict_id {
-            predicted_live_dicts.insert(aid);
+            predicted_retained_dicts.insert(aid);
         }
 
         for (idx, info) in infos.iter().enumerate() {
@@ -778,10 +802,9 @@ impl CasStore {
                     let bm = &mark.live_bitmaps[&pid];
                     for entry_idx in bm.iter() {
                         if let Some(e) = reader.entry_at(entry_idx) {
-                            let reencoded = active_dict_id
-                                .is_some_and(|did| e.codec != Codec::ZstdDict || e.dict_id != did);
+                            let reencoded = chunk_needs_reencode(&e, active_dict_id);
                             if !reencoded && e.codec == Codec::ZstdDict {
-                                predicted_live_dicts.insert(e.dict_id);
+                                predicted_retained_dicts.insert(e.dict_id);
                             }
                         }
                     }
@@ -790,15 +813,7 @@ impl CasStore {
             } else {
                 packs_to_keep += 1;
                 kept_packs.push(info.meta.clone());
-                let reader = &self.packs[&pid];
-                let bm = &mark.live_bitmaps[&pid];
-                for entry_idx in bm.iter() {
-                    if let Some(e) = reader.entry_at(entry_idx) {
-                        if e.codec == Codec::ZstdDict {
-                            predicted_live_dicts.insert(e.dict_id);
-                        }
-                    }
-                }
+                collect_all_pack_dict_ids(&self.packs[&pid], &mut predicted_retained_dicts);
                 PackPlanAction::Keep
             };
             pack_entries.push(PackPlanEntry {
@@ -817,7 +832,7 @@ impl CasStore {
             .manifest
             .dictionaries
             .iter()
-            .filter(|d| !predicted_live_dicts.contains(&d.id))
+            .filter(|d| !predicted_retained_dicts.contains(&d.id))
             .count();
         let dicts_to_delete = if policy.sweep_orphans {
             predicted_dicts_removed_from_manifest + orphan_dict_files

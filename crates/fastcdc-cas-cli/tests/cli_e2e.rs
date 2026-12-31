@@ -601,10 +601,24 @@ fn cli_scrub_clean_corrupted_epipe_and_standalone_zstddict_pack() {
     assert_eq!(sb_json["ok"], false);
     assert_eq!(sb_json["findings"][0]["category"], "budget_exceeded");
 
-    // 3. Corrupt 1 payload byte in pack 1 -> repo scrub exits 1 with valid JSON & pack_payload_crc!
+    // 3. Corrupt 1 payload byte in pack 1 -> default repo scrub (no --deep flag needed!)
+    //    and explicit --deep scrub BOTH exit 1 with valid JSON & pack_payload_crc!
     let mut p1 = fs::read(&pack1_path).unwrap();
     p1[40] ^= 0x01;
     fs::write(&pack1_path, &p1).unwrap();
+
+    let bad_default = Command::new(bin())
+        .args(["scrub", repo_s, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_default.status.code(), Some(1));
+    let bad_default_json: serde_json::Value = serde_json::from_slice(&bad_default.stdout).unwrap();
+    assert_eq!(bad_default_json["ok"], false);
+    assert!(bad_default_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["category"] == "pack_payload_crc"));
 
     let bad = Command::new(bin())
         .args(["scrub", repo_s, "--deep", "--json"])
@@ -619,13 +633,24 @@ fn cli_scrub_clean_corrupted_epipe_and_standalone_zstddict_pack() {
         .iter()
         .any(|f| f["category"] == "pack_payload_crc"));
 
-    // Standalone scrub on corrupted pack 1 also exits 1!
+    // Explicit --shallow scrub clearly labels output as `(structure-only)`.
+    let shallow_out = Command::new(bin())
+        .args(["scrub", repo_s, "--shallow"])
+        .output()
+        .unwrap();
+    assert_eq!(shallow_out.status.code(), Some(0));
+    let shallow_txt = String::from_utf8_lossy(&shallow_out.stdout);
+    assert!(
+        shallow_txt.contains("(structure-only)"),
+        "shallow scrub must label human output as structure-only: {shallow_txt:?}"
+    );
+
+    // Default standalone scrub (without --deep) on corrupted pack 1 also exits 1!
     let stand_bad = Command::new(bin())
         .args([
             "scrub",
             "--pack-file",
             pack1_path.to_str().unwrap(),
-            "--deep",
             "--json",
         ])
         .output()
@@ -633,6 +658,11 @@ fn cli_scrub_clean_corrupted_epipe_and_standalone_zstddict_pack() {
     assert_eq!(stand_bad.status.code(), Some(1));
     let stand_bad_json: serde_json::Value = serde_json::from_slice(&stand_bad.stdout).unwrap();
     assert_eq!(stand_bad_json["ok"], false);
+    assert!(stand_bad_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["category"] == "pack_payload_crc"));
 
     // 4. Close stdout early (guaranteed EPIPE!) on `scrub --deep --json` over the corrupted repo:
     //    MUST STILL exit 1 (NEVER 0, NEVER panic 101)!
@@ -740,13 +770,13 @@ fn cli_inspect_pack_chunks_limit_broken_pipe_and_terminal_escape_sanitization() 
         "inspect panicked on EPIPE: {epipe_stderr}"
     );
 
-    // 4. Terminal-escape & Unicode bidi override sanitization in human `diff` and `ls`!
+    // 4. Terminal-escape, line-separator & Unicode bidi/format sanitization in human `diff` and `ls`!
     let d2 = TempDir::new().unwrap();
     fs::write(d2.path().join("base.json"), &json_payload).unwrap();
-    let hostile_name = "evil-\x1b[31mred-\u{202e}txt.bin";
+    let hostile_name = "evil-\x1b[31mred-\u{202e}\u{2028}\u{200b}txt.bin";
     fs::write(d2.path().join(hostile_name), b"hostile-terminal-test").unwrap();
 
-    let hostile_tag = "note=bad\x1b[31m-\u{202e}tag";
+    let hostile_tag = "note=bad\x1b[31m-\u{202e}\u{2029}tag";
     let out2 = Command::new(bin())
         .args([
             "snapshot",
@@ -775,18 +805,20 @@ fn cli_inspect_pack_chunks_limit_broken_pipe_and_terminal_escape_sanitization() 
         "raw ESC leaked into human diff output: {diff_txt:?}"
     );
     assert!(
-        !diff_txt.contains('\u{202e}'),
-        "raw bidi U+202E leaked into human diff output: {diff_txt:?}"
+        !diff_txt.contains('\u{202e}')
+            && !diff_txt.contains('\u{2028}')
+            && !diff_txt.contains('\u{200b}'),
+        "raw bidi/format/separator leaked into human diff output: {diff_txt:?}"
     );
-    assert!(diff_txt.contains("\\x1b[31mred-\\u{202e}txt.bin"));
+    assert!(diff_txt.contains("\\x1b[31mred-\\u{202e}\\u{2028}\\u{200b}txt.bin"));
 
     let ls_human = Command::new(bin()).args(["ls", repo_s]).output().unwrap();
     assert!(ls_human.status.success());
     let ls_txt = String::from_utf8_lossy(&ls_human.stdout);
     assert!(!ls_txt.contains('\x1b'), "raw ESC leaked into ls output");
     assert!(
-        !ls_txt.contains('\u{202e}'),
-        "raw bidi U+202E leaked into ls output"
+        !ls_txt.contains('\u{202e}') && !ls_txt.contains('\u{2029}'),
+        "raw bidi/paragraph-separator leaked into ls output"
     );
-    assert!(ls_txt.contains("\\x1b[31m-\\u{202e}tag"));
+    assert!(ls_txt.contains("\\x1b[31m-\\u{202e}\\u{2029}tag"));
 }

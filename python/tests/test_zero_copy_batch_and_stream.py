@@ -395,6 +395,44 @@ def test_python_v02_repack_merkle_diff_bundle_and_scrub(tmp_path: Path) -> None:
         assert (out_v2 / "c.bin").read_bytes() == (src_v2 / "c.bin").read_bytes()
         assert store_b.scrub(deep=True, threads=2)["ok"] is True
 
+    # Failed rename in export_snapshot (dest is an existing directory) cleans up its temp file.
+    export_parent = tmp_path / "export-fail-parent"
+    export_parent.mkdir()
+    blocking_dir = export_parent / "already-a-dir"
+    blocking_dir.mkdir()
+    with fcdc.CasStore(repo_a) as store_a, pytest.raises(OSError):
+        store_a.export_snapshot(s1, blocking_dir)
+    leaked = [p.name for p in export_parent.iterdir() if p.name.startswith(".tmp-bundle-")]
+    assert leaked == [], f"failed export_snapshot leaked temp file(s): {leaked}"
+
+
+def test_get_stream_short_write_window_is_linear_not_quadratic(tmp_path: Path) -> None:
+    payload = _prng_bytes(0x7711, 256 * 1024)
+
+    class TinyStepWriter:
+        def __init__(self, step: int) -> None:
+            self.step = step
+            self.out = bytearray()
+            self.total_bytes_handed = 0
+
+        def write(self, data: bytes) -> int:
+            self.total_bytes_handed += len(data)
+            take = min(self.step, len(data))
+            self.out.extend(data[:take])
+            return take
+
+    with fcdc.CasStore(tmp_path / "repo") as store:
+        sid = store.put_bytes(payload)
+        writer = TinyStepWriter(step=32)
+        n = store.get_stream(sid, writer)
+        assert n == len(payload)
+        assert bytes(writer.out) == payload
+        # Without adaptive windowing, 256 KiB / 32 = 8192 calls would hand ~1 GiB total;
+        # with adaptive O(n) windowing it stays well under 4x payload + 1 chunk window.
+        assert writer.total_bytes_handed < len(payload) * 4 + 256 * 1024, (
+            f"short-write adapter copied {writer.total_bytes_handed} B for {len(payload)} B payload"
+        )
+
 
 def test_zero_unsafe_audit_in_fastcdc_cas_py() -> None:
     src_dir = REPO_ROOT / "crates" / "fastcdc-cas-py" / "src"
